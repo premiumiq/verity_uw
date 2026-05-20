@@ -1,0 +1,108 @@
+{# Phase D — Envelope total strip at the top of the Plan tab.
+
+  Three states:
+    - Cannot estimate (some rows missing both estimate and override)
+    - Pre-approval (live total, not yet locked)
+    - Locked (frozen at approval; status pill from drift if available)
+
+  Required context:
+    - cost_summary : dict   -- IntakeService.compute_intake_cost_summary
+    - drift        : dict | None
+#}
+
+{% set missing = cost_summary.missing_row_codes %}
+{% set locked  = cost_summary.locked %}
+{% set status  = drift.drift_status if drift and drift.drift_status else None %}
+
+<div class="border border-zinc-200 rounded p-3 bg-white text-sm">
+
+  {% if missing %}
+    {# ─── Cannot estimate ─────────────────────────────────── #}
+    <div class="text-rose-700">
+      <span class="font-semibold">Cannot estimate envelope</span> —
+      {{ missing | length }} plan row{{ '' if missing | length == 1 else 's' }}
+      need workload sizing or override:
+      <span class="font-mono text-xs ml-1">
+        {% for code in missing %}{{ code }}{% if not loop.last %}, {% endif %}{% endfor %}
+      </span>
+    </div>
+    <div class="mt-1 text-xs text-zinc-500">
+      Open each plan row's sizing card and either fill in workload assumptions
+      or set an override with explanation.
+    </div>
+
+  {% else %}
+    <div class="flex items-center justify-between flex-wrap gap-3">
+      <div class="flex items-center gap-4">
+        <div>
+          <span class="text-xs uppercase tracking-wider text-zinc-500">Yearly cost envelope</span>
+          <div class="font-mono text-base font-semibold">
+            ${{ '{:,.2f}'.format(cost_summary.total_estimate_usd | float) }}
+            <span class="text-xs text-zinc-500 font-normal">+ {{ '%g'|format(cost_summary.upside_pct|float) }}% upside</span>
+          </div>
+        </div>
+        <div class="border-l border-zinc-200 pl-4">
+          <span class="text-xs uppercase tracking-wider text-zinc-500">
+            {{ 'Locked cap' if locked else 'Approved cap (preview)' }}
+          </span>
+          <div class="font-mono text-base font-semibold">
+            ${{ '{:,.2f}'.format(cost_summary.total_envelope_usd | float) }}
+          </div>
+        </div>
+
+        {% if drift and drift.actual_yearly_usd and drift.actual_yearly_usd | float > 0 %}
+          <div class="border-l border-zinc-200 pl-4">
+            <span class="text-xs uppercase tracking-wider text-zinc-500">Actual (365d)</span>
+            <div class="font-mono text-base font-semibold">
+              ${{ '{:,.2f}'.format(drift.actual_yearly_usd | float) }}
+            </div>
+          </div>
+        {% endif %}
+      </div>
+
+      <div class="flex items-center gap-2">
+        {% if locked %}
+          {% if status %}
+            {% set status_class = {
+              'within':         'bg-emerald-50 text-emerald-700 border-emerald-200',
+              'trending_over':  'bg-amber-50 text-amber-700 border-amber-200',
+              'over':           'bg-rose-50 text-rose-700 border-rose-200',
+            }[status] %}
+            <span class="text-xs px-2 py-0.5 rounded border {{ status_class }} uppercase tracking-wider">
+              {{ status | replace('_', ' ') }}
+            </span>
+          {% else %}
+            <span class="text-xs px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 uppercase tracking-wider">
+              locked
+            </span>
+          {% endif %}
+        {% else %}
+          <span class="text-xs px-2 py-0.5 rounded bg-zinc-100 text-zinc-600 uppercase tracking-wider">
+            pre-approval
+          </span>
+        {% endif %}
+
+        {% if cost_summary.any_override %}
+          <span class="text-xs px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 uppercase tracking-wider">
+            includes override
+          </span>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if locked and cost_summary.locked_envelope %}
+      <div class="mt-2 text-[11px] text-zinc-500">
+        Locked
+        {% if cost_summary.locked_envelope.locked_at %}
+          {{ cost_summary.locked_envelope.locked_at.strftime('%Y-%m-%d %H:%M') if cost_summary.locked_envelope.locked_at.strftime else cost_summary.locked_envelope.locked_at }}
+        {% endif %}
+        {% if cost_summary.locked_envelope.locked_by %}
+          · {{ cost_summary.locked_envelope.locked_by }}
+        {% endif %}
+        {% if cost_summary.locked_envelope.locked_role %}
+          · {{ cost_summary.locked_envelope.locked_role }}
+        {% endif %}
+      </div>
+    {% endif %}
+  {% endif %}
+</div>

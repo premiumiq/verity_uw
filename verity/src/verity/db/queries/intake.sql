@@ -616,3 +616,396 @@ UNION ALL
 SELECT 'tool'::text, COUNT(*)
 FROM governance.tool tl
 WHERE NOT EXISTS (SELECT 1 FROM linked WHERE entity_type='tool' AND entity_id=tl.id);
+
+
+-- ============================================================
+-- PHASE D — BUSINESS CASE ENVELOPE (cost + ROI)
+-- ============================================================
+-- See docs/architecture/governance-intake.md § Phase D.
+
+
+-- ── PLAN ESTIMATE (per plan row, possibly many scenarios) ────
+
+-- name: insert_plan_estimate
+-- Create a new estimate scenario for a plan row. Caller is
+-- responsible for deactivating siblings first if make_active=True.
+INSERT INTO governance.intake_artifact_plan_estimate (
+    plan_id,
+    scenario_label, scenario_notes,
+    proposed_model_id, purpose_text,
+    expected_input_size_tokens, expected_output_size_tokens,
+    expected_invocations_per_year, peak_multiplier,
+    seasonality_pattern_text, expected_tool_call_count,
+    expected_input_file, expected_input_file_avg_kb, expected_input_file_max_kb,
+    is_active, created_by, acting_as_role
+) VALUES (
+    %(plan_id)s,
+    %(scenario_label)s, %(scenario_notes)s,
+    %(proposed_model_id)s, %(purpose_text)s,
+    %(expected_input_size_tokens)s, %(expected_output_size_tokens)s,
+    %(expected_invocations_per_year)s, %(peak_multiplier)s,
+    %(seasonality_pattern_text)s, %(expected_tool_call_count)s,
+    %(expected_input_file)s, %(expected_input_file_avg_kb)s, %(expected_input_file_max_kb)s,
+    %(is_active)s, %(created_by)s, %(acting_as_role)s::governance.studio_role
+)
+RETURNING *;
+
+-- name: update_plan_estimate
+-- Update author-supplied assumption fields. Derived numbers and
+-- override are NOT touched here (they have their own queries).
+UPDATE governance.intake_artifact_plan_estimate
+   SET scenario_label              = COALESCE(%(scenario_label)s, scenario_label),
+       scenario_notes               = %(scenario_notes)s,
+       proposed_model_id            = %(proposed_model_id)s,
+       purpose_text                 = %(purpose_text)s,
+       expected_input_size_tokens   = %(expected_input_size_tokens)s,
+       expected_output_size_tokens  = %(expected_output_size_tokens)s,
+       expected_invocations_per_year= %(expected_invocations_per_year)s,
+       peak_multiplier              = COALESCE(%(peak_multiplier)s, peak_multiplier),
+       seasonality_pattern_text     = %(seasonality_pattern_text)s,
+       expected_tool_call_count     = COALESCE(%(expected_tool_call_count)s, expected_tool_call_count),
+       expected_input_file          = COALESCE(%(expected_input_file)s, expected_input_file),
+       expected_input_file_avg_kb   = %(expected_input_file_avg_kb)s,
+       expected_input_file_max_kb   = %(expected_input_file_max_kb)s,
+       updated_at                   = now()
+ WHERE id = %(estimate_id)s
+RETURNING *;
+
+-- name: update_plan_estimate_derived
+-- Persist the formula-based numbers + estimate_basis JSONB. Called by
+-- IntakeService.compute_plan_estimate after pricing math.
+UPDATE governance.intake_artifact_plan_estimate
+   SET cost_estimate_per_invocation_usd = %(per_invocation_usd)s,
+       cost_estimate_yearly_usd          = %(yearly_usd)s,
+       estimate_basis                    = %(estimate_basis)s::jsonb,
+       updated_at                        = now()
+ WHERE id = %(estimate_id)s
+RETURNING *;
+
+-- name: set_plan_estimate_override
+-- Set the manual yearly-cost override. Pair with explanation; the DB
+-- CHECK will reject NULL/non-NULL mismatches.
+UPDATE governance.intake_artifact_plan_estimate
+   SET cost_override_yearly_usd  = %(override_usd)s,
+       cost_override_explanation = %(explanation)s,
+       updated_at                = now()
+ WHERE id = %(estimate_id)s
+RETURNING *;
+
+-- name: deactivate_sibling_estimates
+-- Run before activate_plan_estimate to clear the partial unique
+-- index slot for the plan row.
+UPDATE governance.intake_artifact_plan_estimate
+   SET is_active = false, updated_at = now()
+ WHERE plan_id = %(plan_id)s
+   AND id <> %(estimate_id)s
+   AND is_active = true;
+
+-- name: activate_plan_estimate
+UPDATE governance.intake_artifact_plan_estimate
+   SET is_active = true, updated_at = now()
+ WHERE id = %(estimate_id)s
+RETURNING *;
+
+-- name: get_plan_estimate
+SELECT * FROM governance.intake_artifact_plan_estimate
+ WHERE id = %(estimate_id)s;
+
+-- name: list_plan_estimates_for_plan_row
+SELECT * FROM governance.intake_artifact_plan_estimate
+ WHERE plan_id = %(plan_id)s
+ ORDER BY is_active DESC, created_at ASC;
+
+-- name: get_active_plan_estimate
+SELECT * FROM governance.intake_artifact_plan_estimate
+ WHERE plan_id = %(plan_id)s AND is_active = true;
+
+-- name: list_active_estimates_for_intake
+-- Drives the envelope calc and the Plan-tab UI. One row per plan row;
+-- the LEFT JOIN means plan rows with no estimate yet still appear
+-- (their effective_yearly_usd will be NULL — the envelope refuses
+-- to lock until every plan row has either a formula estimate or an
+-- override).
+SELECT
+    p.id                                          AS plan_id,
+    p.intake_id                                   AS intake_id,
+    p.proposed_kind::text                         AS proposed_kind,
+    p.proposed_name                               AS proposed_name,
+    p.realized_entity_id                          AS realized_entity_id,
+    e.id                                          AS estimate_id,
+    e.scenario_label                              AS scenario_label,
+    e.cost_estimate_yearly_usd                    AS cost_estimate_yearly_usd,
+    e.cost_override_yearly_usd                    AS cost_override_yearly_usd,
+    COALESCE(e.cost_override_yearly_usd, e.cost_estimate_yearly_usd)
+                                                  AS effective_yearly_usd,
+    (e.cost_override_yearly_usd IS NOT NULL)      AS is_overridden
+FROM governance.intake_artifact_plan p
+LEFT JOIN governance.intake_artifact_plan_estimate e
+       ON e.plan_id = p.id AND e.is_active = true
+WHERE p.intake_id = %(intake_id)s
+ORDER BY p.proposed_kind, p.proposed_name;
+
+-- name: delete_plan_estimate
+DELETE FROM governance.intake_artifact_plan_estimate
+ WHERE id = %(estimate_id)s
+RETURNING id;
+
+
+-- ── INTAKE COST ENVELOPE ─────────────────────────────────────
+
+-- name: upsert_intake_cost_envelope
+-- Re-locking after re-approval replaces the prior row. The locking
+-- *event* (date, role, who) is also captured on approval_signoff;
+-- this row is the live cap value.
+INSERT INTO governance.intake_cost_envelope (
+    intake_id, total_yearly_estimate_usd, upside_pct,
+    total_yearly_envelope_usd, any_row_override,
+    locked_by, locked_role, approval_request_id, notes
+) VALUES (
+    %(intake_id)s, %(total_yearly_estimate_usd)s, %(upside_pct)s,
+    %(total_yearly_envelope_usd)s, %(any_row_override)s,
+    %(locked_by)s, %(locked_role)s::governance.studio_role,
+    %(approval_request_id)s, %(notes)s
+)
+ON CONFLICT (intake_id) DO UPDATE SET
+    total_yearly_estimate_usd = EXCLUDED.total_yearly_estimate_usd,
+    upside_pct                = EXCLUDED.upside_pct,
+    total_yearly_envelope_usd = EXCLUDED.total_yearly_envelope_usd,
+    any_row_override          = EXCLUDED.any_row_override,
+    locked_at                 = now(),
+    locked_by                 = EXCLUDED.locked_by,
+    locked_role               = EXCLUDED.locked_role,
+    approval_request_id       = EXCLUDED.approval_request_id,
+    notes                     = EXCLUDED.notes
+RETURNING *;
+
+-- name: get_intake_cost_envelope
+SELECT * FROM governance.intake_cost_envelope
+ WHERE intake_id = %(intake_id)s;
+
+-- name: delete_intake_cost_envelope
+DELETE FROM governance.intake_cost_envelope
+ WHERE intake_id = %(intake_id)s
+RETURNING id;
+
+
+-- ── INTAKE ROI ASSESSMENT ────────────────────────────────────
+
+-- name: insert_roi_assessment
+INSERT INTO governance.intake_roi_assessment (
+    intake_id, scenario_label, scenario_notes,
+    labor_hours_saved_per_year, loaded_labor_cost_per_hour_usd,
+    annual_premium_in_scope_usd, loss_ratio_improvement_pp,
+    submission_volume_per_year, bind_rate_uplift_pp, avg_premium_per_bound_usd,
+    risk_avoidance_yearly_usd, risk_avoidance_basis,
+    other_benefit_label, other_benefit_yearly_usd,
+    ai_spend_yearly_usd, ai_spend_basis,
+    hitl_oversight_fte, hitl_loaded_cost_per_fte_usd,
+    infrastructure_yearly_usd, build_cost_one_time_usd,
+    horizon_years, discount_rate_pct,
+    is_active, created_by, acting_as_role
+) VALUES (
+    %(intake_id)s, %(scenario_label)s, %(scenario_notes)s,
+    %(labor_hours_saved_per_year)s, %(loaded_labor_cost_per_hour_usd)s,
+    %(annual_premium_in_scope_usd)s, %(loss_ratio_improvement_pp)s,
+    %(submission_volume_per_year)s, %(bind_rate_uplift_pp)s, %(avg_premium_per_bound_usd)s,
+    %(risk_avoidance_yearly_usd)s, %(risk_avoidance_basis)s,
+    %(other_benefit_label)s, %(other_benefit_yearly_usd)s,
+    %(ai_spend_yearly_usd)s, %(ai_spend_basis)s,
+    %(hitl_oversight_fte)s, %(hitl_loaded_cost_per_fte_usd)s,
+    %(infrastructure_yearly_usd)s, %(build_cost_one_time_usd)s,
+    %(horizon_years)s, %(discount_rate_pct)s,
+    %(is_active)s, %(created_by)s, %(acting_as_role)s::governance.studio_role
+)
+RETURNING *;
+
+-- name: update_roi_assessment_assumptions
+-- Updates author-supplied assumption fields. Derived numbers handled by
+-- update_roi_assessment_derived. Lock fields handled by lock_roi_assessment.
+UPDATE governance.intake_roi_assessment
+   SET scenario_label                  = COALESCE(%(scenario_label)s, scenario_label),
+       scenario_notes                  = %(scenario_notes)s,
+       labor_hours_saved_per_year      = %(labor_hours_saved_per_year)s,
+       loaded_labor_cost_per_hour_usd  = %(loaded_labor_cost_per_hour_usd)s,
+       annual_premium_in_scope_usd     = %(annual_premium_in_scope_usd)s,
+       loss_ratio_improvement_pp       = %(loss_ratio_improvement_pp)s,
+       submission_volume_per_year      = %(submission_volume_per_year)s,
+       bind_rate_uplift_pp             = %(bind_rate_uplift_pp)s,
+       avg_premium_per_bound_usd       = %(avg_premium_per_bound_usd)s,
+       risk_avoidance_yearly_usd       = %(risk_avoidance_yearly_usd)s,
+       risk_avoidance_basis            = %(risk_avoidance_basis)s,
+       other_benefit_label             = %(other_benefit_label)s,
+       other_benefit_yearly_usd        = %(other_benefit_yearly_usd)s,
+       ai_spend_yearly_usd             = %(ai_spend_yearly_usd)s,
+       ai_spend_basis                  = COALESCE(%(ai_spend_basis)s, ai_spend_basis),
+       hitl_oversight_fte              = %(hitl_oversight_fte)s,
+       hitl_loaded_cost_per_fte_usd    = %(hitl_loaded_cost_per_fte_usd)s,
+       infrastructure_yearly_usd       = %(infrastructure_yearly_usd)s,
+       build_cost_one_time_usd         = %(build_cost_one_time_usd)s,
+       horizon_years                   = COALESCE(%(horizon_years)s, horizon_years),
+       discount_rate_pct               = COALESCE(%(discount_rate_pct)s, discount_rate_pct),
+       updated_at                      = now()
+ WHERE id = %(roi_id)s
+RETURNING *;
+
+-- name: update_roi_assessment_derived
+UPDATE governance.intake_roi_assessment
+   SET labor_savings_yearly_usd      = %(labor_savings_yearly_usd)s,
+       loss_ratio_savings_yearly_usd = %(loss_ratio_savings_yearly_usd)s,
+       premium_uplift_yearly_usd     = %(premium_uplift_yearly_usd)s,
+       total_benefit_yearly_usd      = %(total_benefit_yearly_usd)s,
+       total_run_cost_yearly_usd     = %(total_run_cost_yearly_usd)s,
+       net_annual_benefit_usd        = %(net_annual_benefit_usd)s,
+       payback_period_months         = %(payback_period_months)s,
+       npv_horizon_usd               = %(npv_horizon_usd)s,
+       roi_pct                       = %(roi_pct)s,
+       updated_at                    = now()
+ WHERE id = %(roi_id)s
+RETURNING *;
+
+-- name: deactivate_sibling_roi_assessments
+UPDATE governance.intake_roi_assessment
+   SET is_active = false, updated_at = now()
+ WHERE intake_id = %(intake_id)s
+   AND id <> %(roi_id)s
+   AND is_active = true;
+
+-- name: activate_roi_assessment
+UPDATE governance.intake_roi_assessment
+   SET is_active = true, updated_at = now()
+ WHERE id = %(roi_id)s
+RETURNING *;
+
+-- name: lock_roi_assessment
+UPDATE governance.intake_roi_assessment
+   SET locked_at           = now(),
+       locked_by           = %(locked_by)s,
+       locked_role         = %(locked_role)s::governance.studio_role,
+       approval_request_id = %(approval_request_id)s,
+       updated_at          = now()
+ WHERE id = %(roi_id)s
+RETURNING *;
+
+-- name: get_roi_assessment
+SELECT * FROM governance.intake_roi_assessment
+ WHERE id = %(roi_id)s;
+
+-- name: list_roi_assessments_for_intake
+SELECT * FROM governance.intake_roi_assessment
+ WHERE intake_id = %(intake_id)s
+ ORDER BY is_active DESC, created_at ASC;
+
+-- name: get_active_roi_for_intake
+SELECT * FROM governance.intake_roi_assessment
+ WHERE intake_id = %(intake_id)s AND is_active = true;
+
+-- name: delete_roi_assessment
+DELETE FROM governance.intake_roi_assessment
+ WHERE id = %(roi_id)s
+RETURNING id;
+
+
+-- ── DRIFT + ACTUALS (analytics-view wrappers) ────────────────
+
+-- name: get_intake_actuals
+-- Always returns one row per intake (LEFT JOIN in the view), even
+-- when no realized entities exist. Zeros for everything in that case.
+SELECT * FROM analytics.v_intake_actuals
+ WHERE intake_id = %(intake_id)s;
+
+-- name: get_intake_cost_drift
+-- Returns one row when an envelope is locked, zero rows otherwise.
+SELECT * FROM analytics.v_intake_cost_drift
+ WHERE intake_id = %(intake_id)s;
+
+-- name: list_realized_entity_breakdown
+-- Per-realized-entity drilldown for the drift card. UNION across
+-- agent and task plan rows; tools and prompts excluded (they don't
+-- produce independent invocation log entries — their cost rolls up
+-- into the calling agent / task).
+WITH agent_rows AS (
+    SELECT
+        p.id                                                    AS plan_id,
+        p.proposed_kind::text                                   AS proposed_kind,
+        p.proposed_name                                         AS proposed_name,
+        p.realized_entity_id                                    AS realized_entity_id,
+        SUM(c.total_cost_usd)                                   AS yearly_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '30 days'
+                 THEN c.total_cost_usd ELSE 0 END)              AS trailing_30d_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '90 days'
+                 THEN c.total_cost_usd ELSE 0 END)              AS trailing_90d_usd,
+        MAX(c.started_at)                                       AS last_invocation_at
+    FROM governance.intake_artifact_plan p
+    JOIN governance.agent_version av ON av.agent_id = p.realized_entity_id
+    JOIN runtime.agent_decision_log dl
+      ON dl.entity_version_id = av.id AND dl.entity_type = 'agent'
+    JOIN analytics.v_model_invocation_cost c ON c.decision_log_id = dl.id
+    WHERE p.intake_id = %(intake_id)s
+      AND p.proposed_kind = 'agent'
+      AND p.realized_entity_id IS NOT NULL
+      AND c.started_at > now() - interval '365 days'
+    GROUP BY p.id, p.proposed_kind, p.proposed_name, p.realized_entity_id
+),
+task_rows AS (
+    SELECT
+        p.id                                                    AS plan_id,
+        p.proposed_kind::text                                   AS proposed_kind,
+        p.proposed_name                                         AS proposed_name,
+        p.realized_entity_id                                    AS realized_entity_id,
+        SUM(c.total_cost_usd)                                   AS yearly_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '30 days'
+                 THEN c.total_cost_usd ELSE 0 END)              AS trailing_30d_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '90 days'
+                 THEN c.total_cost_usd ELSE 0 END)              AS trailing_90d_usd,
+        MAX(c.started_at)                                       AS last_invocation_at
+    FROM governance.intake_artifact_plan p
+    JOIN governance.task_version tv ON tv.task_id = p.realized_entity_id
+    JOIN runtime.agent_decision_log dl
+      ON dl.entity_version_id = tv.id AND dl.entity_type = 'task'
+    JOIN analytics.v_model_invocation_cost c ON c.decision_log_id = dl.id
+    WHERE p.intake_id = %(intake_id)s
+      AND p.proposed_kind = 'task'
+      AND p.realized_entity_id IS NOT NULL
+      AND c.started_at > now() - interval '365 days'
+    GROUP BY p.id, p.proposed_kind, p.proposed_name, p.realized_entity_id
+)
+SELECT * FROM agent_rows
+UNION ALL
+SELECT * FROM task_rows
+ORDER BY yearly_usd DESC NULLS LAST;
+
+
+-- ── QUOTA GUIDANCE (registry detail callout) ─────────────────
+
+-- name: find_intake_envelope_for_realized_entity
+-- Reverse lookup: a registered agent / task → its plan row → the
+-- parent intake's envelope. Returns at most one row (the partial
+-- unique index on (intake_id) means at most one envelope per intake;
+-- the plan-row UNIQUE (intake_id, proposed_kind, proposed_name)
+-- means at most one plan row maps the realized entity).
+SELECT
+    i.code                                  AS intake_code,
+    env.total_yearly_envelope_usd           AS intake_envelope_usd,
+    e.cost_estimate_yearly_usd              AS plan_row_yearly_usd,
+    e.cost_override_yearly_usd              AS plan_row_override_usd,
+    COALESCE(e.cost_override_yearly_usd, e.cost_estimate_yearly_usd)
+                                            AS plan_row_effective_yearly_usd,
+    e.peak_multiplier                       AS peak_multiplier
+FROM governance.intake_artifact_plan p
+JOIN governance.intake i              ON i.id = p.intake_id
+LEFT JOIN governance.intake_artifact_plan_estimate e
+       ON e.plan_id = p.id AND e.is_active = true
+LEFT JOIN governance.intake_cost_envelope env
+       ON env.intake_id = i.id
+WHERE p.proposed_kind = %(entity_kind)s::governance.entity_type
+  AND p.realized_entity_id = %(entity_id)s
+LIMIT 1;
+
+
+-- ── MODEL CATALOG (UI dropdown) ──────────────────────────────
+
+-- name: list_active_models_for_dropdown
+SELECT id, provider, model_id, display_name, modality, context_window
+  FROM governance.model
+ WHERE status = 'active'
+ ORDER BY provider, display_name;

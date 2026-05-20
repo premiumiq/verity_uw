@@ -422,3 +422,181 @@ CREATE INDEX IF NOT EXISTS idx_signoff_request
 --   - They link to canonical_requirements via requirement_feature_link
 --   - requirement_coverage carries the authored compliance prose
 -- See docs/architecture/governance-intake.md § 9 (revised).
+
+
+-- ============================================================
+-- PHASE D — BUSINESS CASE ENVELOPE (cost + ROI)
+-- ============================================================
+-- Each plan row has zero or many "estimate" scenarios; exactly one
+-- is active (enforced by the partial unique index below) and feeds
+-- the intake-level cost envelope. Each intake has zero or many ROI
+-- assessments with the same scenario pattern.
+--
+-- intake_artifact_plan itself is NOT modified — this is purely
+-- additive. See docs/architecture/governance-intake.md § Phase D.
+
+
+-- ── PLAN ESTIMATE (scenario-level cost forecast for one plan row) ──
+
+CREATE TABLE IF NOT EXISTS governance.intake_artifact_plan_estimate (
+    id                                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    plan_id                           uuid NOT NULL
+                                          REFERENCES governance.intake_artifact_plan(id) ON DELETE CASCADE,
+
+    -- Scenario identity. 'expected' is the canonical default; authors
+    -- can add 'best', 'worst', or any free-form label. Switching the
+    -- active scenario flips is_active in one transaction.
+    scenario_label                    varchar(60) NOT NULL DEFAULT 'expected',
+    scenario_notes                    text,
+
+    -- ─── Assumptions (author-supplied) ────────────────────────
+    proposed_model_id                 uuid REFERENCES governance.model(id),
+    purpose_text                      text,                              -- cost-justification narrative
+    expected_input_size_tokens        integer,
+    expected_output_size_tokens       integer,
+    expected_invocations_per_year     integer,
+    -- Peak month / average month. Feeds quota guidance, not the
+    -- headline yearly figure (peak is a within-year shape).
+    peak_multiplier                   numeric(6,2) NOT NULL DEFAULT 1.00,
+    seasonality_pattern_text          text,
+    expected_tool_call_count          integer NOT NULL DEFAULT 0,
+    expected_input_file               boolean NOT NULL DEFAULT false,
+    expected_input_file_avg_kb        integer,
+    expected_input_file_max_kb        integer,
+
+    -- ─── Derived (set by IntakeService.compute_plan_estimate) ──
+    cost_estimate_per_invocation_usd  numeric(14,6),
+    cost_estimate_yearly_usd          numeric(14,2),
+    -- {formula_usd, history_usd, blend, sample_n, computed_at}.
+    estimate_basis                    jsonb,
+
+    -- ─── Manual override (overrides the derived yearly figure) ──
+    cost_override_yearly_usd          numeric(14,2),
+    cost_override_explanation         text,
+    -- Override + explanation are mutually present (both NULL or both NOT NULL).
+    CONSTRAINT chk_estimate_override_pair CHECK (
+        (cost_override_yearly_usd IS NULL) = (cost_override_explanation IS NULL)
+    ),
+
+    -- ─── Activation + audit ───────────────────────────────────
+    is_active                         boolean NOT NULL DEFAULT true,
+    created_by                        varchar(200) NOT NULL,
+    acting_as_role                    governance.studio_role,
+    created_at                        timestamptz NOT NULL DEFAULT now(),
+    updated_at                        timestamptz NOT NULL DEFAULT now()
+);
+
+-- At most one active scenario per plan row. The partial unique index
+-- is the canonical enforcement; service code switches active scenario
+-- via `UPDATE ... SET is_active = (id = :chosen_id)` inside one txn.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_plan_estimate_active
+    ON governance.intake_artifact_plan_estimate(plan_id) WHERE is_active = true;
+
+CREATE INDEX IF NOT EXISTS idx_plan_estimate_plan
+    ON governance.intake_artifact_plan_estimate(plan_id);
+
+
+-- ── INTAKE ROI ASSESSMENT (intake-level business case) ─────────
+-- Same scenario pattern as plan estimates. Default benefit categories
+-- adapted from Forrester TEI for P&C insurance.
+
+CREATE TABLE IF NOT EXISTS governance.intake_roi_assessment (
+    id                                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    intake_id                         uuid NOT NULL
+                                          REFERENCES governance.intake(id) ON DELETE CASCADE,
+
+    scenario_label                    varchar(60) NOT NULL DEFAULT 'expected',
+    scenario_notes                    text,
+
+    -- ─── Benefit assumptions (annual; nullable means "not quantified") ──
+    -- Direct labour savings: hours × loaded hourly rate.
+    labor_hours_saved_per_year        numeric(12,2),
+    loaded_labor_cost_per_hour_usd    numeric(10,2),
+
+    -- Loss-ratio improvement: premium-in-scope × Δ loss-ratio (in pp).
+    annual_premium_in_scope_usd       numeric(14,2),
+    loss_ratio_improvement_pp         numeric(6,3),
+
+    -- Premium / revenue uplift: submissions × Δ bind-rate × avg premium.
+    submission_volume_per_year        integer,
+    bind_rate_uplift_pp               numeric(6,3),
+    avg_premium_per_bound_usd         numeric(12,2),
+
+    -- Probability-weighted fines / fraud / leakage avoidance.
+    risk_avoidance_yearly_usd         numeric(14,2),
+    risk_avoidance_basis              text,
+
+    -- Catch-all benefit category for things outside the framework.
+    other_benefit_label               text,
+    other_benefit_yearly_usd          numeric(14,2),
+
+    -- ─── Cost assumptions ─────────────────────────────────────
+    -- AI spend defaults from intake_cost_envelope.total_yearly_envelope_usd
+    -- when ai_spend_basis = 'cost_envelope'; honoured as-is when
+    -- ai_spend_basis = 'manual_override' (e.g. when computing ROI
+    -- before envelope is locked).
+    ai_spend_yearly_usd               numeric(14,2),
+    ai_spend_basis                    varchar(40) NOT NULL DEFAULT 'cost_envelope',
+    hitl_oversight_fte                numeric(6,2),
+    hitl_loaded_cost_per_fte_usd      numeric(12,2),
+    infrastructure_yearly_usd         numeric(12,2),
+    build_cost_one_time_usd           numeric(14,2),
+
+    -- ─── Framing ──────────────────────────────────────────────
+    horizon_years                     numeric(4,1) NOT NULL DEFAULT 3.0,
+    discount_rate_pct                 numeric(5,2) NOT NULL DEFAULT 10.00,
+
+    -- ─── Derived (recomputed on save) ─────────────────────────
+    labor_savings_yearly_usd          numeric(14,2),
+    loss_ratio_savings_yearly_usd     numeric(14,2),
+    premium_uplift_yearly_usd         numeric(14,2),
+    total_benefit_yearly_usd          numeric(14,2),
+    total_run_cost_yearly_usd         numeric(14,2),
+    net_annual_benefit_usd            numeric(14,2),
+    payback_period_months             numeric(6,2),
+    npv_horizon_usd                   numeric(14,2),
+    roi_pct                           numeric(8,2),
+
+    -- ─── Activation + lock + audit ────────────────────────────
+    is_active                         boolean NOT NULL DEFAULT true,
+    locked_at                         timestamptz,
+    locked_by                         varchar(200),
+    locked_role                       governance.studio_role,
+    approval_request_id               uuid REFERENCES governance.approval_request(id),
+
+    created_by                        varchar(200) NOT NULL,
+    acting_as_role                    governance.studio_role,
+    created_at                        timestamptz NOT NULL DEFAULT now(),
+    updated_at                        timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_roi_active
+    ON governance.intake_roi_assessment(intake_id) WHERE is_active = true;
+
+CREATE INDEX IF NOT EXISTS idx_roi_intake
+    ON governance.intake_roi_assessment(intake_id);
+
+
+-- ── INTAKE COST ENVELOPE (locked spend cap) ────────────────────
+-- One row per intake (intake_id UNIQUE). Re-locking after re-approval
+-- replaces the row; the locking *event* is audited via approval_signoff.
+-- total_yearly_envelope_usd is the +20% upside band over the sum of
+-- each plan row's active estimate (or override).
+
+CREATE TABLE IF NOT EXISTS governance.intake_cost_envelope (
+    id                          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    intake_id                   uuid NOT NULL UNIQUE
+                                    REFERENCES governance.intake(id) ON DELETE CASCADE,
+    total_yearly_estimate_usd   numeric(14,2) NOT NULL,
+    upside_pct                  numeric(5,2)  NOT NULL DEFAULT 20.00,
+    total_yearly_envelope_usd   numeric(14,2) NOT NULL,
+    any_row_override            boolean       NOT NULL DEFAULT false,
+    locked_at                   timestamptz   NOT NULL DEFAULT now(),
+    locked_by                   varchar(200)  NOT NULL,
+    locked_role                 governance.studio_role NOT NULL,
+    approval_request_id         uuid REFERENCES governance.approval_request(id),
+    notes                       text
+);
+
+CREATE INDEX IF NOT EXISTS idx_envelope_intake
+    ON governance.intake_cost_envelope(intake_id);

@@ -1,0 +1,119 @@
+{# Phase D — Cost drift card on the Overview tab.
+
+  Renders only when an envelope is locked (``drift.envelope_usd is not none``).
+  Read-only: shows locked vs actuals side-by-side with a status pill,
+  plus a collapsible per-realized-entity breakdown.
+
+  Required context:
+    - drift   : dict | None  -- output of IntakeService.compute_actual_drift
+                                (with .breakdown nested)
+#}
+
+{% if drift and drift.envelope_usd is not none %}
+  {% set status = drift.drift_status or 'within' %}
+  {% set status_class = {
+      'within':         'bg-emerald-50 text-emerald-700 border-emerald-200',
+      'trending_over':  'bg-amber-50 text-amber-700 border-amber-200',
+      'over':           'bg-rose-50 text-rose-700 border-rose-200',
+  }[status] %}
+
+  <section class="border border-zinc-200 rounded p-4 bg-white">
+    <div class="flex items-center justify-between mb-3">
+      <h3 class="text-sm font-semibold text-zinc-700">Cost drift</h3>
+      <span class="text-xs px-2 py-0.5 rounded border {{ status_class }} uppercase tracking-wider">
+        {{ status | replace('_', ' ') }}
+      </span>
+    </div>
+
+    <div class="grid grid-cols-2 gap-4 text-sm">
+      <div>
+        <div class="text-xs uppercase tracking-wider text-zinc-500 mb-1">Locked envelope</div>
+        <div class="font-mono text-base font-semibold">
+          ${{ '{:,.2f}'.format(drift.envelope_usd | float) }}
+        </div>
+        <div class="text-[11px] text-zinc-500 mt-1">
+          Locked
+          {% if drift.locked_at %}
+            {{ drift.locked_at.strftime('%Y-%m-%d') if drift.locked_at.strftime else drift.locked_at }}
+          {% endif %}
+          {% if drift.locked_by %} · {{ drift.locked_by }}{% endif %}
+          {% if drift.locked_role %} · {{ drift.locked_role }}{% endif %}
+        </div>
+      </div>
+
+      <div>
+        <div class="text-xs uppercase tracking-wider text-zinc-500 mb-1">Actuals</div>
+        <table class="w-full text-sm">
+          <tr><td>Trailing 365d</td><td class="text-right font-mono">${{ '{:,.2f}'.format(drift.actual_yearly_usd | float) }}</td></tr>
+          <tr><td>Trailing 90d</td><td class="text-right font-mono">${{ '{:,.2f}'.format(drift.actual_trailing_90d_usd | float) }}</td></tr>
+          <tr><td>90d annualised</td><td class="text-right font-mono">${{ '{:,.2f}'.format(drift.actual_90d_annualised_usd | float) }}</td></tr>
+          <tr><td>Trailing 30d</td><td class="text-right font-mono">${{ '{:,.2f}'.format(drift.actual_trailing_30d_usd | float) }}</td></tr>
+        </table>
+      </div>
+    </div>
+
+    {% if drift.drift_pct is not none %}
+      <div class="mt-3 pt-3 border-t border-zinc-200 text-xs text-zinc-600">
+        Drift:
+        <span class="font-mono font-semibold {% if drift.drift_pct > 0 %}text-rose-700{% else %}text-emerald-700{% endif %}">
+          {{ '{:+.1f}%'.format(drift.drift_pct | float) }}
+        </span>
+        {% if drift.last_invocation_at %}
+          · Last invocation
+          {{ drift.last_invocation_at.strftime('%Y-%m-%d %H:%M') if drift.last_invocation_at.strftime else drift.last_invocation_at }}
+        {% endif %}
+      </div>
+    {% endif %}
+
+    {% if drift.breakdown %}
+      <details class="mt-3">
+        <summary class="cursor-pointer text-xs text-blue-700 hover:underline">
+          Per-realized-entity breakdown ({{ drift.breakdown | length }})
+        </summary>
+        <table class="w-full text-xs mt-2">
+          <thead class="text-zinc-500 uppercase tracking-wider">
+            <tr>
+              <th class="text-left py-1">Plan row</th>
+              <th class="text-right py-1">365d</th>
+              <th class="text-right py-1">90d</th>
+              <th class="text-right py-1">30d</th>
+              <th class="text-right py-1">Last seen</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for b in drift.breakdown %}
+              <tr class="border-t border-zinc-100">
+                <td class="py-1 font-mono">{{ b.proposed_name }}
+                  <span class="text-[10px] text-zinc-500 ml-1">({{ b.proposed_kind }})</span>
+                </td>
+                <td class="py-1 text-right font-mono">${{ '{:,.2f}'.format(b.yearly_usd | float) if b.yearly_usd is not none else '—' }}</td>
+                <td class="py-1 text-right font-mono">${{ '{:,.2f}'.format(b.trailing_90d_usd | float) if b.trailing_90d_usd is not none else '—' }}</td>
+                <td class="py-1 text-right font-mono">${{ '{:,.2f}'.format(b.trailing_30d_usd | float) if b.trailing_30d_usd is not none else '—' }}</td>
+                <td class="py-1 text-right text-[11px] text-zinc-500">
+                  {% if b.last_invocation_at %}
+                    {{ b.last_invocation_at.strftime('%Y-%m-%d') if b.last_invocation_at.strftime else b.last_invocation_at }}
+                  {% else %}—{% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </details>
+    {% endif %}
+  </section>
+{% elif drift and drift.actual_yearly_usd and drift.actual_yearly_usd | float > 0 %}
+  {# Fallback: actuals exist but no envelope locked yet. Show actuals only. #}
+  <section class="border border-zinc-200 rounded p-4 bg-white">
+    <div class="flex items-center justify-between mb-3">
+      <h3 class="text-sm font-semibold text-zinc-700">Actual spend</h3>
+      <span class="text-xs px-2 py-0.5 rounded bg-zinc-100 text-zinc-600 uppercase tracking-wider">
+        envelope not locked
+      </span>
+    </div>
+    <table class="w-full text-sm max-w-md">
+      <tr><td>Trailing 365d</td><td class="text-right font-mono">${{ '{:,.2f}'.format(drift.actual_yearly_usd | float) }}</td></tr>
+      <tr><td>Trailing 90d</td><td class="text-right font-mono">${{ '{:,.2f}'.format(drift.actual_trailing_90d_usd | float) }}</td></tr>
+      <tr><td>Trailing 30d</td><td class="text-right font-mono">${{ '{:,.2f}'.format(drift.actual_trailing_30d_usd | float) }}</td></tr>
+    </table>
+  </section>
+{% endif %}

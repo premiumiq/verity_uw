@@ -401,6 +401,11 @@
           {% endif %}
         </section>
       {% endif %}
+
+      {# Phase D — Business case (ROI) and drift cards. Both visible
+         to all view personas; edit-actions guarded inside the partials. #}
+      {% include 'studio/_partials/business_case_card.html' %}
+      {% include 'studio/_partials/cost_drift_card.html' %}
   </div>
 {% endif %}
 
@@ -609,6 +614,10 @@
         prohibited use case. No artifact plan may be produced.
       </div>
     {% else %}
+      {% if cost_summary %}
+        {% include 'studio/_partials/envelope_header.html' %}
+      {% endif %}
+
       {% if plan %}
         <table class="w-full text-sm border border-zinc-200 rounded">
           <thead class="bg-zinc-50 text-zinc-600 text-xs uppercase">
@@ -703,6 +712,25 @@
                     {% endif %}
                   </td>
                 </tr>
+
+                {# Phase D — sizing sub-row.
+                   Only meaningful for kinds that can carry workload cost
+                   (agent / task). Tools and prompts are inputs to other
+                   plan rows, not standalone invocations.
+                   Two visual modes:
+                     - default: one-line summary with "Edit sizing →"
+                     - expanded: full assumption + override card #}
+                {% if p.proposed_kind in ('agent', 'task') %}
+                  {% set _expanded = (show_estimate_id == (p.id | string)) %}
+                  {% with plan_row = p,
+                          active_estimate = plan_estimates.get(p.id | string),
+                          scenarios = plan_estimates_all.get(p.id | string, []),
+                          expanded = _expanded,
+                          new_scenario = (_expanded and request.query_params.get('new_scenario') == '1'),
+                          models = active_models %}
+                    {% include 'studio/_partials/plan_estimate_card.html' %}
+                  {% endwith %}
+                {% endif %}
               {% endif %}
             {% endfor %}
           </tbody>

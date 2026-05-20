@@ -1,0 +1,343 @@
+{# Phase D — Business case (ROI) card on the Overview tab.
+
+  Two modes:
+    - "summary" (default): read-only display of the active scenario
+      with five-bucket benefit breakdown and headline metrics.
+    - "expanded" (?edit_roi=1 or ?new_roi=1): full edit form.
+
+  Forrester TEI structure adapted for P&C:
+    - Annual benefits: labour, loss-ratio, premium uplift, risk avoidance, other
+    - Annual costs:    AI spend (default from envelope), HITL FTE, infrastructure
+    - One-time:        build cost
+    - Framing:         horizon (years), WACC (discount rate %)
+    - Derived:         net annual, payback, NPV, ROI %
+
+  Required context:
+    - intake
+    - active_roi          : dict | None
+    - roi_scenarios       : list[dict]
+    - edit_roi            : bool      -- ?edit_roi=1
+    - new_roi             : bool      -- ?new_roi=1
+    - cost_summary        : dict      -- for AI-spend reference
+    - persona / is_action_allowed
+#}
+
+{% set base_url = "/studio/intake/" ~ intake.application_code ~ "/" ~ intake.code %}
+{% set can_edit = is_action_allowed(persona, 'edit_roi_assessment') %}
+{% set roi      = active_roi if not new_roi else None %}
+{% set roi_id   = (roi.id | string) if roi else "" %}
+
+<section class="border border-zinc-200 rounded p-4 bg-white">
+  <div class="flex items-center justify-between mb-3">
+    <h3 class="text-sm font-semibold text-zinc-700">Business case</h3>
+    {% if roi and roi.locked_at %}
+      <span class="text-xs text-zinc-500">
+        Locked {{ roi.locked_at.strftime('%Y-%m-%d') if roi.locked_at.strftime else roi.locked_at }}
+        by {{ roi.locked_by }} · {{ roi.locked_role }}
+      </span>
+    {% elif roi %}
+      <span class="text-xs px-2 py-0.5 rounded bg-blue-50 text-blue-800">draft</span>
+    {% endif %}
+  </div>
+
+  {# ── Scenario chips ───────────────────────────────────────── #}
+  <div class="flex items-center gap-2 flex-wrap mb-4">
+    <span class="text-xs uppercase tracking-wider text-zinc-500 mr-1">Scenarios:</span>
+    {% for sc in roi_scenarios %}
+      {% if sc.is_active %}
+        <span class="text-xs px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-medium">
+          ● {{ sc.scenario_label }}
+        </span>
+      {% elif can_edit %}
+        <form method="POST"
+              action="{{ base_url }}/roi/{{ sc.id }}/activate"
+              class="inline">
+          <button type="submit"
+                  class="text-xs px-2 py-0.5 rounded bg-zinc-100 hover:bg-zinc-200 text-zinc-700">
+            ○ {{ sc.scenario_label }}
+          </button>
+        </form>
+      {% else %}
+        <span class="text-xs px-2 py-0.5 rounded bg-zinc-100 text-zinc-500">
+          ○ {{ sc.scenario_label }}
+        </span>
+      {% endif %}
+    {% endfor %}
+    {% if can_edit and not edit_roi and not new_roi %}
+      <a href="{{ base_url }}?tab=overview&new_roi=1"
+         class="text-xs px-2 py-0.5 rounded border border-dashed border-zinc-300 text-zinc-500 hover:border-zinc-400">
+        + Add scenario
+      </a>
+    {% endif %}
+  </div>
+
+  {% if not roi and not new_roi %}
+    {# ── Empty state ──────────────────────────────────────── #}
+    <div class="text-sm text-zinc-500 py-4 text-center border border-dashed border-zinc-200 rounded">
+      No business case captured yet.
+      {% if can_edit %}
+        <a href="{{ base_url }}?tab=overview&new_roi=1" class="text-blue-700 hover:underline">Add a scenario →</a>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% if (edit_roi or new_roi) and can_edit %}
+    {# ── EDIT FORM ─────────────────────────────────────────── #}
+    <form method="POST"
+          action="{{ base_url }}/roi{% if roi_id %}/{{ roi_id }}{% endif %}/save"
+          class="space-y-4 text-sm">
+
+      {% if new_roi %}
+        <div>
+          <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Scenario label</label>
+          <input name="scenario_label" required value="expected"
+                 placeholder="expected | best | worst | custom"
+                 class="w-full px-2 py-1.5 border rounded text-sm">
+        </div>
+      {% endif %}
+
+      <div>
+        <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Notes (optional)</label>
+        <textarea name="scenario_notes" rows="2"
+                  placeholder="What changes between this scenario and the others?"
+                  class="w-full px-2 py-1.5 border rounded text-sm">{{ roi.scenario_notes or '' if roi else '' }}</textarea>
+      </div>
+
+      {# Annual benefits #}
+      <fieldset class="border border-zinc-200 rounded p-3">
+        <legend class="text-xs uppercase tracking-wider text-zinc-500 px-2">Annual benefits</legend>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Labour hours saved / yr</label>
+            <input name="labor_hours_saved_per_year" type="number" min="0" step="1"
+                   value="{{ roi.labor_hours_saved_per_year or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Loaded labour cost / hr ($)</label>
+            <input name="loaded_labor_cost_per_hour_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.loaded_labor_cost_per_hour_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3 mt-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Annual premium in scope ($)</label>
+            <input name="annual_premium_in_scope_usd" type="number" min="0" step="1"
+                   value="{{ roi.annual_premium_in_scope_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Δ loss-ratio (pp)</label>
+            <input name="loss_ratio_improvement_pp" type="number" step="0.001"
+                   value="{{ roi.loss_ratio_improvement_pp or '' if roi else '' }}"
+                   placeholder="e.g. 0.5 = 0.5pp better"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-3 mt-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Submissions / yr</label>
+            <input name="submission_volume_per_year" type="number" min="0" step="1"
+                   value="{{ roi.submission_volume_per_year or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Δ bind-rate (pp)</label>
+            <input name="bind_rate_uplift_pp" type="number" step="0.001"
+                   value="{{ roi.bind_rate_uplift_pp or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Avg premium / bound ($)</label>
+            <input name="avg_premium_per_bound_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.avg_premium_per_bound_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3 mt-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Risk avoidance / yr ($)</label>
+            <input name="risk_avoidance_yearly_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.risk_avoidance_yearly_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Risk avoidance basis</label>
+            <input name="risk_avoidance_basis"
+                   value="{{ roi.risk_avoidance_basis or '' if roi else '' }}"
+                   placeholder="Probability × impact, fines, fraud, leakage"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3 mt-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Other benefit label</label>
+            <input name="other_benefit_label"
+                   value="{{ roi.other_benefit_label or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Other benefit / yr ($)</label>
+            <input name="other_benefit_yearly_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.other_benefit_yearly_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+      </fieldset>
+
+      {# Annual costs #}
+      <fieldset class="border border-zinc-200 rounded p-3">
+        <legend class="text-xs uppercase tracking-wider text-zinc-500 px-2">Annual costs</legend>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">AI spend basis</label>
+            <select name="ai_spend_basis" class="w-full px-2 py-1.5 border rounded text-sm">
+              <option value="cost_envelope" {% if not roi or roi.ai_spend_basis == 'cost_envelope' %}selected{% endif %}>cost_envelope (auto)</option>
+              <option value="manual_override" {% if roi and roi.ai_spend_basis == 'manual_override' %}selected{% endif %}>manual_override</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">AI spend yearly $ (manual only)</label>
+            <input name="ai_spend_yearly_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.ai_spend_yearly_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+
+        <p class="text-[11px] text-zinc-500 mt-2">
+          When basis is <code>cost_envelope</code>, AI spend is taken from the locked envelope
+          ({% if cost_summary %}<span class="font-mono">${{ '{:,.2f}'.format(cost_summary.total_envelope_usd | float) }}</span>{% else %}—{% endif %})
+          on save and on every recompute.
+        </p>
+
+        <div class="grid grid-cols-3 gap-3 mt-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">HITL oversight FTE</label>
+            <input name="hitl_oversight_fte" type="number" min="0" step="0.01"
+                   value="{{ roi.hitl_oversight_fte or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">HITL loaded cost / FTE ($)</label>
+            <input name="hitl_loaded_cost_per_fte_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.hitl_loaded_cost_per_fte_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Infrastructure / yr ($)</label>
+            <input name="infrastructure_yearly_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.infrastructure_yearly_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-3 mt-3">
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Build cost (one-time, $)</label>
+            <input name="build_cost_one_time_usd" type="number" min="0" step="0.01"
+                   value="{{ roi.build_cost_one_time_usd or '' if roi else '' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Horizon (years)</label>
+            <input name="horizon_years" type="number" min="1" step="0.5"
+                   value="{{ roi.horizon_years if roi else '3.0' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-500 mb-1">Discount rate (%)</label>
+            <input name="discount_rate_pct" type="number" min="0" step="0.01"
+                   value="{{ roi.discount_rate_pct if roi else '10.00' }}"
+                   class="w-full px-2 py-1.5 border rounded text-sm">
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="flex items-center gap-3">
+        <button type="submit" class="verity-btn verity-btn-primary verity-btn-sm">
+          {{ 'Save scenario' if new_roi else 'Recompute & save' }}
+        </button>
+        <a href="{{ base_url }}?tab=overview"
+           class="text-xs text-zinc-500 hover:text-zinc-900">Cancel</a>
+      </div>
+    </form>
+
+  {% elif roi %}
+    {# ── READ-ONLY SUMMARY ─────────────────────────────────── #}
+    <div class="grid grid-cols-2 gap-4">
+
+      <div class="border border-zinc-200 rounded p-3">
+        <h4 class="text-xs uppercase tracking-wider text-zinc-500 mb-2">Annual benefits</h4>
+        <table class="w-full text-sm">
+          <tr><td>Labour savings</td><td class="text-right font-mono">{{ '${:,.0f}'.format(roi.labor_savings_yearly_usd | float) if roi.labor_savings_yearly_usd is not none else '—' }}</td></tr>
+          <tr><td>Loss-ratio</td><td class="text-right font-mono">{{ '${:,.0f}'.format(roi.loss_ratio_savings_yearly_usd | float) if roi.loss_ratio_savings_yearly_usd is not none else '—' }}</td></tr>
+          <tr><td>Premium uplift</td><td class="text-right font-mono">{{ '${:,.0f}'.format(roi.premium_uplift_yearly_usd | float) if roi.premium_uplift_yearly_usd is not none else '—' }}</td></tr>
+          <tr><td>Risk avoidance</td><td class="text-right font-mono">{{ '${:,.0f}'.format(roi.risk_avoidance_yearly_usd | float) if roi.risk_avoidance_yearly_usd is not none else '—' }}</td></tr>
+          <tr><td>{{ roi.other_benefit_label or 'Other' }}</td><td class="text-right font-mono">{{ '${:,.0f}'.format(roi.other_benefit_yearly_usd | float) if roi.other_benefit_yearly_usd is not none else '—' }}</td></tr>
+          <tr class="border-t border-zinc-200"><td class="pt-1 font-semibold">Total benefit</td><td class="pt-1 text-right font-mono font-semibold">{{ '${:,.0f}'.format(roi.total_benefit_yearly_usd | float) if roi.total_benefit_yearly_usd is not none else '—' }}</td></tr>
+        </table>
+      </div>
+
+      <div class="border border-zinc-200 rounded p-3">
+        <h4 class="text-xs uppercase tracking-wider text-zinc-500 mb-2">Annual costs</h4>
+        <table class="w-full text-sm">
+          <tr>
+            <td>AI spend
+              <span class="text-[10px] text-zinc-500">({{ roi.ai_spend_basis }})</span>
+            </td>
+            <td class="text-right font-mono">{{ '${:,.0f}'.format(roi.ai_spend_yearly_usd | float) if roi.ai_spend_yearly_usd is not none else '—' }}</td>
+          </tr>
+          <tr><td>HITL oversight</td><td class="text-right font-mono">{{ '${:,.0f}'.format((roi.hitl_oversight_fte | float) * (roi.hitl_loaded_cost_per_fte_usd | float)) if roi.hitl_oversight_fte is not none and roi.hitl_loaded_cost_per_fte_usd is not none else '—' }}</td></tr>
+          <tr><td>Infrastructure</td><td class="text-right font-mono">{{ '${:,.0f}'.format(roi.infrastructure_yearly_usd | float) if roi.infrastructure_yearly_usd is not none else '—' }}</td></tr>
+          <tr class="border-t border-zinc-200"><td class="pt-1 font-semibold">Run cost subtotal</td><td class="pt-1 text-right font-mono font-semibold">{{ '${:,.0f}'.format(roi.total_run_cost_yearly_usd | float) if roi.total_run_cost_yearly_usd is not none else '—' }}</td></tr>
+          <tr><td class="pt-2 text-zinc-500">Build (one-time)</td><td class="pt-2 text-right font-mono text-zinc-500">{{ '${:,.0f}'.format(roi.build_cost_one_time_usd | float) if roi.build_cost_one_time_usd is not none else '—' }}</td></tr>
+        </table>
+      </div>
+    </div>
+
+    {# Headline metrics #}
+    <div class="mt-4 grid grid-cols-4 gap-3 text-center border-t border-zinc-200 pt-4">
+      <div>
+        <div class="text-[10px] uppercase tracking-wider text-zinc-500">Net annual benefit</div>
+        <div class="text-base font-mono font-semibold {% if roi.net_annual_benefit_usd is not none and roi.net_annual_benefit_usd > 0 %}text-emerald-700{% elif roi.net_annual_benefit_usd is not none %}text-rose-700{% endif %}">
+          {{ '${:,.0f}'.format(roi.net_annual_benefit_usd | float) if roi.net_annual_benefit_usd is not none else '—' }}
+        </div>
+      </div>
+      <div>
+        <div class="text-[10px] uppercase tracking-wider text-zinc-500">Payback</div>
+        <div class="text-base font-mono font-semibold">
+          {{ '{:.1f} mo'.format(roi.payback_period_months | float) if roi.payback_period_months is not none else '—' }}
+        </div>
+      </div>
+      <div>
+        <div class="text-[10px] uppercase tracking-wider text-zinc-500">{{ '%g'|format(roi.horizon_years|float) }}-yr NPV</div>
+        <div class="text-base font-mono font-semibold">
+          {{ '${:,.0f}'.format(roi.npv_horizon_usd | float) if roi.npv_horizon_usd is not none else '—' }}
+        </div>
+      </div>
+      <div>
+        <div class="text-[10px] uppercase tracking-wider text-zinc-500">ROI</div>
+        <div class="text-base font-mono font-semibold">
+          {{ '{:,.1f}%'.format(roi.roi_pct | float) if roi.roi_pct is not none else '—' }}
+        </div>
+      </div>
+    </div>
+    <div class="mt-2 text-[11px] text-zinc-500 text-center">
+      Horizon: {{ '%g'|format(roi.horizon_years|float) }} yrs · WACC: {{ '%g'|format(roi.discount_rate_pct|float) }}%
+    </div>
+
+    {% if can_edit and not roi.locked_at %}
+      <div class="mt-3 text-right">
+        <a href="{{ base_url }}?tab=overview&edit_roi=1"
+           class="text-xs text-blue-700 hover:underline">Edit assumptions →</a>
+      </div>
+    {% endif %}
+  {% endif %}
+</section>

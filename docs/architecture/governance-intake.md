@@ -53,6 +53,9 @@ All five expect a use-case-level inventory with documented purpose, risk classif
 | **Intake requirement** *(new)* | A business / functional / non-functional / compliance requirement raised under a specific intake. | `governance.intake_requirement` |
 | **Artifact plan** *(new)* | The list of registry entities the intake intends to produce, drafted on Studio, eventually realized as actual registry rows. | `governance.intake_artifact_plan` |
 | **Persona** *(new)* | The role a Studio user is currently acting as. Drives nav and authorization. | session cookie + `acting_as_role` on writes |
+| **Plan-row estimate** *(Phase D)* | A scenario for one plan row: assumptions (model, sizing, volume, seasonality, tool count) and the derived per-invocation + yearly cost. Each plan row may have several scenarios (best / expected / worst); exactly one is `is_active=true` at a time and feeds the intake envelope. | `governance.intake_artifact_plan_estimate` |
+| **Cost envelope** *(Phase D)* | The intake-level yearly cost budget locked at approval. Sums each plan row's active estimate (or override) plus a fixed +20% upside band. Becomes quota guidance for every realized agent/task. | `governance.intake_cost_envelope` |
+| **ROI assessment** *(Phase D)* | Intake-level business-case scenario(s): benefits (labour savings, loss-ratio impact, premium/cycle-time uplift, risk avoidance), costs (cost envelope + HITL + infrastructure + build), and derived metrics (net annual benefit, payback months, NPV, ROI %). Mirrors the estimate scenario pattern; one active scenario locked at approval. | `governance.intake_roi_assessment` |
 
 The two requirement concepts are deliberately separate: regulatory obligations describe rules the world imposes on us; intake requirements describe what the business asked us to build. Both trace to agents/tasks, but for different reasons.
 
@@ -757,6 +760,322 @@ Roughly unchanged from the v2 plan, but resequenced now that Phase A has shaped 
 - [ ] **Training & qualification records** — who is qualified to author/approve which class of intake; soft-blocks until met.
 - [ ] **LLM-driven plan generation** — replace rule-based heuristics in `plan_generator.py` with a Claude call behind the same `generate_plan(intake_id)` interface. Cache + audit prompt input/output per the Verity execution engine contract.
 - [ ] **SoD enforcement** — when real auth lands, promote § 5.3 warnings into hard blocks where appropriate.
+
+### Phase D — Business case envelope (cost + ROI)
+
+**Goal.** Make every intake's approval a defensible *business case*: a forecast of yearly AI spend (cost envelope) and a forecast of value returned (ROI assessment), both locked at approval and tracked against actuals once the plan rows are realized. The number a CFO/CIO actually wants — *"this AI use case will cost ~$X/year and return ~$Y/year, payback in N months"* — becomes part of the approval record, not a separate spreadsheet.
+
+**Sequencing.** Phase D is independent of Phase B (compliance reporting) and Phase C (auth/RBAC). It can run in parallel with either. Hard prerequisites: Phase A (plan rows + approval workflow) and the existing model catalog (`governance.model`, `governance.model_price`) and invocation log (`runtime.model_invocation_log` joined via `analytics.v_model_invocation_cost`) — both already shipped and feeding the Usage tab.
+
+**ROI framework.** Forrester TEI's structure (Benefits / Costs / Risk-adjusted) adapted for P&C insurance.
+
+| Bucket | What we capture | Where it comes from |
+|---|---|---|
+| **Direct cost savings** | FTE hours saved × loaded labour cost. Underwriter / claims handler / ops time. | Sponsor + business owner estimate. |
+| **Loss-ratio improvement** | Annual premium in scope × Δ loss-ratio (in pp). | UW analytics / actuarial estimate. |
+| **Premium / revenue uplift** | Δ submissions × bind rate × avg premium. Speed-to-quote translates here. | Distribution / UW estimate. |
+| **Risk & leakage avoidance** | Probability-weighted fines / leakage / fraud savings. | GRC + claims fraud team. |
+| **Other** | Free-form benefit with label + USD. | Sponsor estimate. |
+| **Run cost** | Cost envelope + HITL FTE × loaded cost + infrastructure. | Cost envelope + ops estimate. |
+| **One-time build cost** | Engineering effort to realize the plan rows. | Engineering estimate. |
+| **Risk adjustment** | Confidence band via scenario labels (best / expected / worst). | Author choice; child-table pattern enables this for free. |
+
+Standard derived metrics: **net annual benefit**, **payback period (months)**, **NPV over horizon**, **ROI %**. Defaults: 3-year horizon, 10% discount rate; both configurable per assessment.
+
+**Resolved decisions** (so we don't relitigate):
+
+| # | Decision | Resolution |
+|---|---|---|
+| D-Q-1 | Model catalog source | `governance.model` (status='active'); price from `governance.model_price` (current valid window). |
+| D-Q-2 | Historical per-invocation cost | `analytics.v_model_invocation_cost` — joinable to agent/task/application via `decision_log_id → runtime.agent_decision_log`. |
+| D-Q-3 | Tool-call cost | Apply a fixed **+2% multiplier per declared tool** on top of the formula-based per-invocation cost. Total cost may also be **manually overridden** with mandatory explanation; override deviates from the calculation and is recorded as such. |
+| D-Q-4 | Post-approval display | Show **locked envelope and current actuals side-by-side** with a drift warning when actuals exceed the envelope. |
+| D-Q-5 | Seasonality model | Free text (`seasonality_pattern_text`) for context **plus** numeric `peak_multiplier` (e.g. 3.0 = "Q4 spike is 3× the average month"). No per-month allocation. |
+| D-Q-6 | Volume inputs missing | Allowed. If volume/sizing is empty, the formula yields no estimate; the plan row's active estimate must then carry an **override + explanation** before the envelope can be locked. |
+| D-Q-7 | Headline number | **Yes** — sum each plan row's active-estimate yearly cost (or override) into a single intake-level total displayed at the top of the Plan tab and on the approval signoff form. |
+| D-Q-8 | Estimate as child table | **Yes** — `intake_artifact_plan_estimate` (one or many per plan row, exactly one `is_active=true`). Keeps `intake_artifact_plan` clean (structural intent only) and admits multi-scenario in the future without schema churn. ROI uses the same pattern. |
+| D-Q-9 | ROI grain | Intake-level, not plan-row-level. ROI is a property of the *use case*, not of an individual agent/task. |
+| D-Q-10 | New compliance report? | **No.** No insurer regulator mandates AI-spend reporting today. Cost envelope and ROI are *business-case evidence* and surface in the existing Phase B reports (Intake Inventory, Approval Audit Log, Impact Assessment Register) as a "business case" section/columns. |
+
+#### D.1 Schema
+
+`intake_artifact_plan` is **not modified**. All sizing/cost/scenario state lives in child tables, leaving the plan row as pure structural intent.
+
+- [ ] **`governance.intake_artifact_plan_estimate`** — one or many rows per plan row; exactly one is active.
+
+    ```sql
+    CREATE TABLE governance.intake_artifact_plan_estimate (
+        id                                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        plan_id                           UUID NOT NULL REFERENCES governance.intake_artifact_plan(id) ON DELETE CASCADE,
+
+        scenario_label                    VARCHAR(60) NOT NULL DEFAULT 'expected',  -- best | expected | worst | freeform
+        scenario_notes                    TEXT,
+
+        -- Assumptions
+        proposed_model_id                 UUID REFERENCES governance.model(id),
+        purpose_text                      TEXT,                              -- cost-justification narrative for this plan row
+        expected_input_size_tokens        INTEGER,
+        expected_output_size_tokens       INTEGER,
+        expected_invocations_per_year     INTEGER,
+        peak_multiplier                   NUMERIC(6,2) NOT NULL DEFAULT 1.00,
+        seasonality_pattern_text          TEXT,
+        expected_tool_call_count          INTEGER NOT NULL DEFAULT 0,
+        expected_input_file               BOOLEAN NOT NULL DEFAULT false,
+        expected_input_file_avg_kb        INTEGER,
+        expected_input_file_max_kb        INTEGER,
+
+        -- Derived (set by IntakeService.estimate_cost)
+        cost_estimate_per_invocation_usd  NUMERIC(14,6),
+        cost_estimate_yearly_usd          NUMERIC(14,2),
+        estimate_basis                    JSONB,           -- {formula_usd, history_usd, blend, sample_n, computed_at}
+
+        -- Override (mutually present)
+        cost_override_yearly_usd          NUMERIC(14,2),
+        cost_override_explanation         TEXT,
+        CONSTRAINT chk_override_pair CHECK (
+            (cost_override_yearly_usd IS NULL) = (cost_override_explanation IS NULL)
+        ),
+
+        is_active                         BOOLEAN NOT NULL DEFAULT true,
+        created_by                        VARCHAR(200) NOT NULL,
+        acting_as_role                    governance.studio_role,
+        created_at                        TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at                        TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    -- At most one active scenario per plan row at any time.
+    CREATE UNIQUE INDEX uq_plan_estimate_active
+        ON governance.intake_artifact_plan_estimate(plan_id) WHERE is_active = true;
+    CREATE INDEX idx_plan_estimate_plan
+        ON governance.intake_artifact_plan_estimate(plan_id);
+    ```
+
+    Pattern: switching the active scenario is `UPDATE … SET is_active = (id = :chosen_id)` in one transaction. Rejected scenarios remain in the table as authored history (cheap, useful at audit time).
+
+- [ ] **`governance.intake_roi_assessment`** — intake-level business case; one or many scenarios; exactly one active. Mirrors the estimate pattern.
+
+    ```sql
+    CREATE TABLE governance.intake_roi_assessment (
+        id                                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        intake_id                         UUID NOT NULL REFERENCES governance.intake(id) ON DELETE CASCADE,
+
+        scenario_label                    VARCHAR(60) NOT NULL DEFAULT 'expected',
+        scenario_notes                    TEXT,
+
+        -- ===== Benefit assumptions (annual) =====
+        labor_hours_saved_per_year        NUMERIC(12,2),
+        loaded_labor_cost_per_hour_usd    NUMERIC(10,2),
+
+        annual_premium_in_scope_usd       NUMERIC(14,2),
+        loss_ratio_improvement_pp         NUMERIC(6,3),       -- e.g. 1.5 = -1.5pp on loss ratio
+
+        submission_volume_per_year        INTEGER,
+        bind_rate_uplift_pp               NUMERIC(6,3),
+        avg_premium_per_bound_usd         NUMERIC(12,2),
+
+        risk_avoidance_yearly_usd         NUMERIC(14,2),      -- probability-weighted fines / fraud / leakage
+        risk_avoidance_basis              TEXT,
+
+        other_benefit_label               TEXT,
+        other_benefit_yearly_usd          NUMERIC(14,2),
+
+        -- ===== Cost assumptions =====
+        ai_spend_yearly_usd               NUMERIC(14,2),      -- defaults to current cost-envelope total; overridable
+        ai_spend_basis                    VARCHAR(40) NOT NULL DEFAULT 'cost_envelope',  -- cost_envelope | manual_override
+        hitl_oversight_fte                NUMERIC(6,2),
+        hitl_loaded_cost_per_fte_usd      NUMERIC(12,2),
+        infrastructure_yearly_usd         NUMERIC(12,2),
+        build_cost_one_time_usd           NUMERIC(14,2),
+
+        -- ===== Framing =====
+        horizon_years                     NUMERIC(4,1) NOT NULL DEFAULT 3.0,
+        discount_rate_pct                 NUMERIC(5,2) NOT NULL DEFAULT 10.00,
+
+        -- ===== Derived (recomputed on save) =====
+        labor_savings_yearly_usd          NUMERIC(14,2),
+        loss_ratio_savings_yearly_usd     NUMERIC(14,2),
+        premium_uplift_yearly_usd         NUMERIC(14,2),
+        total_benefit_yearly_usd          NUMERIC(14,2),
+        total_run_cost_yearly_usd         NUMERIC(14,2),
+        net_annual_benefit_usd            NUMERIC(14,2),
+        payback_period_months             NUMERIC(6,2),
+        npv_horizon_usd                   NUMERIC(14,2),
+        roi_pct                           NUMERIC(8,2),
+
+        is_active                         BOOLEAN NOT NULL DEFAULT true,
+        locked_at                         TIMESTAMPTZ,
+        locked_by                         VARCHAR(200),
+        locked_role                       governance.studio_role,
+        approval_request_id               UUID REFERENCES governance.approval_request(id),
+
+        created_by                        VARCHAR(200) NOT NULL,
+        acting_as_role                    governance.studio_role,
+        created_at                        TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at                        TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE UNIQUE INDEX uq_roi_active
+        ON governance.intake_roi_assessment(intake_id) WHERE is_active = true;
+    CREATE INDEX idx_roi_intake
+        ON governance.intake_roi_assessment(intake_id);
+    ```
+
+    All benefit categories are nullable — a sponsor who only quantifies labour savings can leave the others blank, and the derivation rolls up whatever is provided.
+
+- [ ] **`governance.intake_cost_envelope`** — intake-level locked spend cap; sums each plan row's *active* estimate (or override).
+
+    ```sql
+    CREATE TABLE governance.intake_cost_envelope (
+        id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        intake_id                   UUID NOT NULL UNIQUE REFERENCES governance.intake(id) ON DELETE CASCADE,
+        total_yearly_estimate_usd   NUMERIC(14,2) NOT NULL,
+        upside_pct                  NUMERIC(5,2)  NOT NULL DEFAULT 20.00,
+        total_yearly_envelope_usd   NUMERIC(14,2) NOT NULL,   -- estimate × (1 + upside_pct/100)
+        any_row_override            BOOLEAN       NOT NULL DEFAULT false,
+        locked_at                   TIMESTAMPTZ   NOT NULL DEFAULT now(),
+        locked_by                   VARCHAR(200)  NOT NULL,
+        locked_role                 governance.studio_role NOT NULL,
+        approval_request_id         UUID REFERENCES governance.approval_request(id),
+        notes                       TEXT
+    );
+    ```
+
+    `intake_id UNIQUE` means re-locking after re-approval replaces the row. Audit trail of prior values lives on `approval_signoff` (the locking event itself is dated and attributed there).
+
+- [ ] **Analytics views** (in `schema_compliance_views.sql` so the existing migrator order applies them):
+    - `analytics.v_intake_active_estimate` — one row per plan row with the active estimate joined in. Convenience for the envelope calc and the UI.
+    - `analytics.v_intake_actuals` — joins `intake_artifact_plan` (where `realized_entity_id IS NOT NULL`) → realized agent/task → `runtime.agent_decision_log` → `analytics.v_model_invocation_cost`; rolls SUM(`total_cost_usd`) by `intake_id` over rolling 365d / 90d / 30d windows. Columns: `intake_id`, `intake_code`, `application_code`, `actual_yearly_usd`, `actual_trailing_30d_usd`, `actual_trailing_90d_usd`, `realized_entity_count`, `last_invocation_at`.
+    - `analytics.v_intake_cost_drift` — joins `intake_cost_envelope` ↔ `v_intake_actuals`; derives `drift_pct` and `drift_status` ∈ {`within`, `trending_over`, `over`} (`trending_over` = trailing-90d annualised exceeds envelope but rolling-365d does not yet).
+
+- [ ] **No new column on `application_entity`.** Quota guidance is read live: realized entity → plan row → intake envelope. The envelope row is the single source of truth.
+
+#### D.2 Service layer
+
+All methods on `IntakeService`.
+
+**Cost estimate (per plan row):**
+
+- [ ] **`upsert_plan_estimate(plan_row_id, *, scenario_label, assumptions, make_active=True)`** — creates a new scenario or updates an existing one. If `make_active=True`, flips other scenarios for the same plan row to `is_active=false` in the same transaction.
+- [ ] **`compute_plan_estimate(estimate_id, *, with_history=True)`** — pure function over the assumptions on a single estimate row. Steps:
+    1. Load `proposed_model_id` price from `governance.model_price` (current valid window). If sizing inputs incomplete, persist NULLs and return.
+    2. Base per-invocation cost = `(in_tok × in_price + out_tok × out_price) / 1e6`.
+    3. Tool overhead = `× (1 + 0.02 × tool_call_count)`.
+    4. Yearly = `base × invocations_per_year`. (Peak multiplier feeds quota guidance, not the headline yearly figure.)
+    5. If `with_history` and registry has ≥ 5 invocations of the same `proposed_kind` × `proposed_capability_type` × `proposed_model_id` in last 90d, blend 50/50 with `AVG(total_cost_usd)`.
+    6. Persist `cost_estimate_per_invocation_usd`, `cost_estimate_yearly_usd`, and `estimate_basis = {formula_usd, history_usd, blend, sample_n, computed_at}`.
+- [ ] **`set_estimate_override(estimate_id, override_usd, explanation)`** — validates explanation when override is set; clears both when `None`. CHECK constraint enforces the same on the DB side.
+- [ ] **`activate_estimate(estimate_id)`** — flips one scenario to active and the rest off. Logged with `acting_as_role`.
+
+**Cost envelope (intake-level):**
+
+- [ ] **`compute_intake_cost_summary(intake_id)`** — for each plan row picks `active_estimate.cost_override_yearly_usd ?? cost_estimate_yearly_usd`; sums. Returns `{total_estimate_usd, any_override, missing_row_codes}`. `missing_row_codes` lists plan rows with neither value, blocking envelope lock.
+- [ ] **`lock_cost_envelope(intake_id, approval_request_id, locked_by, locked_role)`** — auto-runs after intake-approval commit (same callback that triggers `generate_plan` today). Refuses if `missing_row_codes` non-empty (intake stays approved; non-fatal alert surfaces on the detail page until rows are filled and lock retried). On success inserts envelope with `upside_pct=20.00`.
+- [ ] **`compute_actual_drift(intake_id) -> CostDrift`** — reads `analytics.v_intake_cost_drift` plus per-realized-entity breakdown.
+- [ ] **`quota_guidance_for_entity(entity_kind, entity_id) -> dict | None`** — reverse lookup: realized entity → plan row → intake envelope. Returns `{intake_code, intake_envelope_usd, plan_row_yearly_usd, peak_multiplier}`.
+
+**ROI assessment (intake-level):**
+
+- [ ] **`upsert_roi_assessment(intake_id, *, scenario_label, assumptions, make_active=True)`** — same scenario pattern as plan estimates.
+- [ ] **`compute_roi_assessment(roi_id)`** — pure function. Steps:
+    1. `labor_savings_yearly_usd = labor_hours_saved_per_year × loaded_labor_cost_per_hour_usd` (NULL if either missing).
+    2. `loss_ratio_savings_yearly_usd = annual_premium_in_scope_usd × (loss_ratio_improvement_pp / 100)`.
+    3. `premium_uplift_yearly_usd = submission_volume_per_year × (bind_rate_uplift_pp / 100) × avg_premium_per_bound_usd`.
+    4. `total_benefit_yearly_usd = sum(labor + loss_ratio + premium + risk_avoidance + other)`.
+    5. `ai_spend_yearly_usd` defaults from `intake_cost_envelope.total_yearly_envelope_usd` if `ai_spend_basis='cost_envelope'`; otherwise honoured as manual.
+    6. `total_run_cost_yearly_usd = ai_spend + (hitl_fte × hitl_loaded_cost) + infrastructure`.
+    7. `net_annual_benefit_usd = total_benefit - total_run_cost`.
+    8. `payback_period_months = build_cost_one_time_usd / (net_annual_benefit_usd / 12)` (NULL if net ≤ 0).
+    9. `npv_horizon_usd = -build_cost + Σ_{t=1..horizon} net_annual_benefit / (1+r)^t` (with `r=discount_rate_pct/100`).
+    10. `roi_pct = ((npv_horizon + build_cost) - build_cost) / build_cost × 100`.
+- [ ] **`activate_roi(roi_id)`** — flips active scenario.
+- [ ] **`lock_roi_assessment(intake_id, approval_request_id, locked_by, locked_role)`** — auto-runs alongside `lock_cost_envelope` on intake approval. Locks the active scenario only. If no active scenario exists, a non-fatal alert surfaces on the detail page (ROI is encouraged but not strictly required for approval — sponsor judgment).
+
+#### D.3 Studio UI
+
+- [ ] **Plan tab — per-row sizing card.** Below the existing edit form for each plan row, a collapsible "AI workload sizing" card with the same brand styling as the rest of Compose:
+    - Scenario selector (chips: best / expected / worst, plus "Add scenario"). Each chip flips `is_active`. Chip styling identical to the Compose lifecycle pills.
+    - Model dropdown (`governance.model` where `status='active'`, grouped by provider).
+    - Purpose (textarea — separate from `proposed_description`).
+    - Expected input tokens, output tokens, invocations/year (number inputs).
+    - Peak multiplier, seasonality pattern (number + text).
+    - Tool call count.
+    - File-input toggle + avg/max KB inputs (only shown when toggled).
+    - Computed cost block (read-only): per-invocation USD, yearly USD, basis breakdown ("formula $X · history $Y · blend 50/50 · n=12").
+    - Override slot: yearly USD + explanation textarea (mandatory pair — server-side and DB-side).
+    - Save button (left-aligned, brand class — consistent with all other Plan / Requirements forms).
+
+- [ ] **Plan tab — header total.** Persistent strip at the top of the tab:
+    - "Yearly cost envelope (estimated): **$X**" — sum of active per-row totals.
+    - "+20% upside band: **$X · approved cap = $Y**".
+    - Status pill: `pre-approval` (live recompute), `locked` (frozen at approval), `over` / `trending over` / `within` (post-approval).
+    - When any plan row's active estimate is missing both formula and override, replace the figures with "Cannot estimate — N row(s) need workload sizing or override" and list the row codes inline.
+
+- [ ] **Overview tab — Business case card** (new, post-Triage, before context grid):
+    - Tabs/chips for ROI scenarios (best / expected / worst).
+    - Side-by-side benefit and cost columns with the categories from the framework table above.
+    - Headline strip: "Net annual benefit **$X** · Payback **N months** · 3-year NPV **$Y** · ROI **Z%**".
+    - "Recompute" + "Save scenario" buttons (left-aligned, brand class).
+    - Locked-at + locked-by attribution shown after approval (read-only state).
+
+- [ ] **Overview tab — Drift card** (post-approval only, beside Business case):
+    - Locked envelope (frozen value + lock date + locked_by).
+    - Current actuals: 365d, 90d-annualised, last invocation timestamp.
+    - Drift % and status pill.
+    - Per-realized-entity breakdown (collapsible).
+
+- [ ] **Realized-entity detail pages.** [agent_detail.html](../../verity/src/verity/web/templates/agent_detail.html) and [task_detail.html](../../verity/src/verity/web/templates/task_detail.html) gain a one-line "Cost guidance: $X/year (intake **{code}** envelope)" callout when a plan-row link exists — same style as the existing materiality pill.
+
+- [ ] **Approval signoff form.** When acting as the role responsible for the approval that triggers locking (default: AI Governance), show a non-blocking notice: *"Approving this intake will lock a cost envelope of $X/year and an ROI scenario projecting $Y net annual benefit / N-month payback."* Pulled server-side from `compute_intake_cost_summary` + active ROI; not a separate form field.
+
+#### D.4 JSON API (`/api/v1/governance/intake/{app_code}/{intake_code}/...`)
+
+- [ ] `POST /plan/{plan_id}/estimates`                  — create a new scenario.
+- [ ] `PUT  /plan/{plan_id}/estimates/{estimate_id}`    — update assumptions; recompute on save.
+- [ ] `POST /plan/{plan_id}/estimates/{estimate_id}/activate` — flip active scenario.
+- [ ] `PUT  /plan/{plan_id}/estimates/{estimate_id}/override`  — `{override_usd, explanation}`; null both to clear.
+- [ ] `GET  /cost-summary` — `{total_estimate_usd, total_envelope_usd, any_override, missing_row_codes, locked: bool}`.
+- [ ] `POST /lock-envelope` — manual re-lock (same path the approval workflow calls internally).
+- [ ] `GET  /cost-actuals` — current drift report (drives Studio drift card).
+- [ ] `POST /roi-assessments` / `PUT .../{id}` / `POST .../{id}/activate` — same shape as estimates.
+- [ ] `GET  /roi-summary` — active ROI for the intake (locked or live).
+- [ ] **Persona gates**: `edit_plan_estimate` for sizing + overrides; `edit_roi_assessment` for ROI authoring; `lock_envelope` (typically AI Governance + Engineering Lead); `view_cost_actuals` open to studio + viewer.
+
+#### D.5 Compliance — no new report
+
+There is no insurer regulator that mandates AI-spend or AI-ROI reporting today (NAIC AI Bulletin, NY DFS Circular Letter 7 (2024), CO Reg 10-1-1, EU AI Act all require *governance documentation*, not financial reporting). Cost envelope and ROI are **business-case evidence**, not standalone compliance artifacts. They surface where insurers actually need them — inside the existing Phase B reports.
+
+- [ ] **Extend `intake_inventory`** (Phase B): add `locked_envelope_usd`, `locked_roi_net_annual_benefit_usd`, `locked_roi_payback_months` to the inventory rows. Documents that every approved use case had a quantified business case at approval.
+- [ ] **Extend `approval_audit_log`** (Phase B): per signoff, when the signoff is the one that triggered envelope/ROI lock, surface those values in the row narrative ("approved cost envelope $X, ROI $Y/year, payback N months"). Auditors reading the log see the business case captured at the moment of approval.
+- [ ] **Extend `intake_impact_assessment_register`** (Phase B, high-risk only): add a "Business case" subsection per intake — same locked values, plus the active ROI scenario's risk-avoidance line, since high-risk intakes most need to demonstrate proportionate value.
+- [ ] **Verity feature mapping.** Add `business_case_envelope` to [compliance_seed_static.yaml](../../verity/src/verity/setup/compliance_seed_static.yaml) under `governance_intake`. Map it to `governance_program` (board-level governance includes documented business justification) and `examination_readiness` (auditors expect to see the business case behind every approved AI use case). Update coverage prose to say what the *system* does — locks a quantified business case alongside risk classification, refuses to lock when unquantified — without inventing a regulatory hook that doesn't exist.
+- [ ] **Drop**: any standalone `cost_envelope_register` or `roi_register` report. Not built. If a specific customer / regulator asks later, we add it then.
+
+#### D.6 Tests
+
+- [ ] **`test_plan_estimate.py`** — formula correctness across modalities; tool-overhead (0, 1, 5 tools); missing-input (NULL, not error); history blend math (deterministic given seeded `model_invocation_log`); scenario activation invariant (exactly one active per plan row); override + explanation mutual-exclusion (service + DB CHECK).
+- [ ] **`test_cost_envelope.py`** — lock auto-fires on intake approval; refuses when any active estimate is empty + missing override; re-lock replaces; envelope sums active scenarios only.
+- [ ] **`test_roi_assessment.py`** — derivation correctness for each benefit/cost line; NPV math against a reference table; payback NULL when net ≤ 0; AI-spend default pulls from envelope when `ai_spend_basis='cost_envelope'`; scenario activation invariant.
+- [ ] **`test_cost_drift_view.py`** — `v_intake_actuals` and `v_intake_cost_drift` against seeded invocation rows; status transitions (within → trending_over → over).
+- [ ] **`test_business_case_api.py`** — endpoint happy paths + persona-gate negatives across estimates, envelope, ROI.
+- [ ] **`test_phase_b_extensions.py`** — `intake_inventory`, `approval_audit_log`, `intake_impact_assessment_register` reports include the new business-case columns/sections when an envelope and ROI are locked.
+- [ ] **Seed extension** — [seed_intake_example.py](../../verity/src/verity/setup/seed_intake_example.py): each plan row gets one active `expected` scenario (sized realistically) plus the demo intake gets one active `expected` ROI scenario plus a few seeded `model_invocation_log` rows so the drift card and ROI card show non-trivial values on first load.
+
+#### D.7 Phase D exit criteria
+
+1. Each plan row on `uw-bop-eligibility` has at least one active `intake_artifact_plan_estimate` with a per-invocation and yearly cost; at least one row exercises the override path with explanation.
+2. `uw-bop-eligibility` has at least one active `intake_roi_assessment` with all five derived metrics populated.
+3. Approving the intake auto-locks both `intake_cost_envelope` and the active `intake_roi_assessment`; Plan tab and Overview Business-case card both show `locked` state with attribution.
+4. Overview shows a populated drift card with locked-vs-actuals comparison; status pill reflects the seeded actuals.
+5. Realized agent / task detail pages display the cost-guidance callout linked to the parent envelope.
+6. Existing Phase B reports (`intake_inventory`, `approval_audit_log`, `intake_impact_assessment_register`) include the new business-case columns/sections.
+7. All D.6 tests pass.
+
+#### D.8 Deferred
+
+- **Hard quota enforcement at runtime** — surfacing envelope as a soft warning is in scope; a hard cap that blocks invocations once 100% / 120% of envelope is consumed belongs with production-readiness work (depends on real auth + budget owners + a notification channel).
+- **Per-month or per-tenant allocation** — D-Q-5 leaves us with a single peak multiplier; finer-grained allocation arrives if and when finance asks for monthly accruals.
+- **Multi-currency** — all envelopes and ROI are USD. `model_price.currency` is in the schema if we ever need it; no wiring through D's columns yet.
+- **Vendor pricing roll-ups** — separate "spend by vendor (Anthropic, OpenAI, …)" report belongs alongside Phase C's `vendor_model` table, not here.
+- **Realized vs forecast benefits** — measuring whether the *benefits* in the locked ROI actually materialised (loss-ratio shift, FTE hours saved) requires source-system instrumentation we don't yet own. Phase D locks the forecast and tracks **cost** drift; benefit drift is a future phase.
+- **Standalone AI-spend / AI-ROI compliance reports** — only if a specific customer or regulator asks (D-Q-10). Today: business case lives inside the Phase B reports as evidence.
 
 ---
 

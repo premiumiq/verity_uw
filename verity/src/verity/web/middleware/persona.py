@@ -63,6 +63,10 @@ ACTION_VIEW = "view"
 ACTION_EXPORT_YAML = "export_yaml"
 ACTION_IMPORT_YAML = "import_yaml"
 ACTION_VIEW_REPORTS = "view_reports"
+# Phase D — business case envelope (cost + ROI). See § Phase D.
+ACTION_EDIT_PLAN_ESTIMATE = "edit_plan_estimate"
+ACTION_EDIT_ROI_ASSESSMENT = "edit_roi_assessment"
+ACTION_LOCK_ENVELOPE = "lock_envelope"
 
 
 # Action -> roles allowed. Mirrors § 5.2 of the design doc. Anyone
@@ -102,6 +106,21 @@ _ACTION_ROLES: dict[str, set[StudioRole]] = {
     ACTION_EXPORT_YAML: set(StudioRole) - {StudioRole.VIEWER},
     ACTION_IMPORT_YAML: {StudioRole.AI_GOVERNANCE, StudioRole.ENGINEER},
     ACTION_VIEW_REPORTS: set(StudioRole) - {StudioRole.ENGINEER, StudioRole.VIEWER},
+    # Plan estimate sizing + override: engineer (knows the workload),
+    # business owner (knows the volume), AI governance (oversight).
+    ACTION_EDIT_PLAN_ESTIMATE: {
+        StudioRole.ENGINEER, StudioRole.BUSINESS_OWNER, StudioRole.AI_GOVERNANCE,
+    },
+    # ROI authoring: business owner owns the value story; AI governance
+    # validates it; model risk reviews loss-ratio assumptions.
+    ACTION_EDIT_ROI_ASSESSMENT: {
+        StudioRole.BUSINESS_OWNER, StudioRole.AI_GOVERNANCE, StudioRole.MODEL_RISK,
+    },
+    # Manual envelope lock (auto-lock at approval is governance-driven).
+    # Engineer can re-lock when filling in previously-missing rows.
+    ACTION_LOCK_ENVELOPE: {
+        StudioRole.AI_GOVERNANCE, StudioRole.ENGINEER,
+    },
 }
 
 
@@ -141,6 +160,9 @@ ACTION_LABELS: dict[str, str] = {
     ACTION_EXPORT_YAML:            "Export YAML",
     ACTION_IMPORT_YAML:            "Import YAML",
     ACTION_VIEW_REPORTS:           "View compliance reports",
+    ACTION_EDIT_PLAN_ESTIMATE:     "Edit plan-row sizing + cost override",
+    ACTION_EDIT_ROI_ASSESSMENT:    "Edit ROI assumptions",
+    ACTION_LOCK_ENVELOPE:          "Lock cost envelope",
 }
 
 # Stable display order for the matrix (groups related actions). The
@@ -164,6 +186,9 @@ ACTION_ORDER: list[str] = [
     ACTION_EXPORT_YAML,
     ACTION_IMPORT_YAML,
     ACTION_VIEW_REPORTS,
+    ACTION_EDIT_PLAN_ESTIMATE,
+    ACTION_EDIT_ROI_ASSESSMENT,
+    ACTION_LOCK_ENVELOPE,
 ]
 
 # One-sentence role purpose. Lifted from the design doc so the help

@@ -316,3 +316,169 @@ SELECT
 FROM governance.approval_request ar
 JOIN governance.intake i           ON i.id = ar.intake_id
 LEFT JOIN governance.approval_signoff s ON s.approval_request_id = ar.id;
+
+
+-- ============================================================
+-- PHASE D — BUSINESS CASE ENVELOPE VIEWS
+-- ============================================================
+-- Three views that turn locked envelopes + active estimates +
+-- runtime invocation log into a drift report.
+-- See docs/architecture/governance-intake.md § Phase D.
+
+
+-- ── v_intake_active_estimate ─────────────────────────────────
+-- Convenience view: one row per plan row with the *active* scenario
+-- joined in. Used by the envelope calc, the Plan-tab UI, and the
+-- intake_inventory report extension.
+CREATE OR REPLACE VIEW analytics.v_intake_active_estimate AS
+SELECT
+    p.id                                  AS plan_id,
+    p.intake_id                           AS intake_id,
+    p.proposed_kind::text                 AS proposed_kind,
+    p.proposed_name                       AS proposed_name,
+    p.realized_entity_id                  AS realized_entity_id,
+    e.id                                  AS estimate_id,
+    e.scenario_label                      AS scenario_label,
+    e.proposed_model_id                   AS proposed_model_id,
+    e.expected_input_size_tokens          AS expected_input_size_tokens,
+    e.expected_output_size_tokens         AS expected_output_size_tokens,
+    e.expected_invocations_per_year       AS expected_invocations_per_year,
+    e.peak_multiplier                     AS peak_multiplier,
+    e.expected_tool_call_count            AS expected_tool_call_count,
+    e.cost_estimate_per_invocation_usd    AS cost_estimate_per_invocation_usd,
+    e.cost_estimate_yearly_usd            AS cost_estimate_yearly_usd,
+    e.cost_override_yearly_usd            AS cost_override_yearly_usd,
+    -- Effective per-row yearly: override wins when present.
+    COALESCE(e.cost_override_yearly_usd, e.cost_estimate_yearly_usd)
+                                          AS effective_yearly_usd,
+    (e.cost_override_yearly_usd IS NOT NULL) AS is_overridden
+FROM governance.intake_artifact_plan p
+LEFT JOIN governance.intake_artifact_plan_estimate e
+       ON e.plan_id = p.id AND e.is_active = true;
+
+
+-- ── v_intake_actuals ─────────────────────────────────────────
+-- Rolls up actual spend per intake over rolling windows. Plan rows
+-- with realized_entity_id NULL contribute nothing. The CTE structure
+-- is:
+--   1. realized — plan rows with a registry entity behind them
+--   2. agent_costs / task_costs — dollars per realized entity over
+--      rolling 30/90/365d windows (LEFT JOIN to model_invocation_log
+--      via the version table; entity_type='tool' rows are skipped
+--      because tool plan rows don't generate independent invocation
+--      log entries — their costs accrue to the calling agent/task).
+--   3. by_intake — aggregate to intake level.
+CREATE OR REPLACE VIEW analytics.v_intake_actuals AS
+WITH realized AS (
+    SELECT
+        p.id                  AS plan_id,
+        p.intake_id           AS intake_id,
+        p.proposed_kind::text AS kind,
+        p.realized_entity_id  AS entity_id
+    FROM governance.intake_artifact_plan p
+    WHERE p.realized_entity_id IS NOT NULL
+      AND p.proposed_kind IN ('agent', 'task')
+),
+agent_costs AS (
+    SELECT
+        r.intake_id,
+        r.plan_id,
+        r.entity_id,
+        SUM(c.total_cost_usd)                                    AS yearly_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '30 days'
+                 THEN c.total_cost_usd ELSE 0 END)               AS trailing_30d_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '90 days'
+                 THEN c.total_cost_usd ELSE 0 END)               AS trailing_90d_usd,
+        MAX(c.started_at)                                        AS last_invocation_at
+    FROM realized r
+    JOIN governance.agent_version av ON av.agent_id = r.entity_id
+    JOIN runtime.agent_decision_log dl
+      ON dl.entity_version_id = av.id
+     AND dl.entity_type = 'agent'
+    JOIN analytics.v_model_invocation_cost c ON c.decision_log_id = dl.id
+    WHERE r.kind = 'agent'
+      AND c.started_at > now() - interval '365 days'
+    GROUP BY r.intake_id, r.plan_id, r.entity_id
+),
+task_costs AS (
+    SELECT
+        r.intake_id,
+        r.plan_id,
+        r.entity_id,
+        SUM(c.total_cost_usd)                                    AS yearly_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '30 days'
+                 THEN c.total_cost_usd ELSE 0 END)               AS trailing_30d_usd,
+        SUM(CASE WHEN c.started_at > now() - interval '90 days'
+                 THEN c.total_cost_usd ELSE 0 END)               AS trailing_90d_usd,
+        MAX(c.started_at)                                        AS last_invocation_at
+    FROM realized r
+    JOIN governance.task_version tv ON tv.task_id = r.entity_id
+    JOIN runtime.agent_decision_log dl
+      ON dl.entity_version_id = tv.id
+     AND dl.entity_type = 'task'
+    JOIN analytics.v_model_invocation_cost c ON c.decision_log_id = dl.id
+    WHERE r.kind = 'task'
+      AND c.started_at > now() - interval '365 days'
+    GROUP BY r.intake_id, r.plan_id, r.entity_id
+),
+all_costs AS (
+    SELECT * FROM agent_costs
+    UNION ALL
+    SELECT * FROM task_costs
+)
+SELECT
+    i.id                                                AS intake_id,
+    i.code                                              AS intake_code,
+    a.name                                              AS application_code,
+    COALESCE(SUM(c.yearly_usd), 0)                      AS actual_yearly_usd,
+    COALESCE(SUM(c.trailing_30d_usd), 0)                AS actual_trailing_30d_usd,
+    COALESCE(SUM(c.trailing_90d_usd), 0)                AS actual_trailing_90d_usd,
+    COUNT(c.entity_id) FILTER (WHERE c.entity_id IS NOT NULL) AS realized_entity_count,
+    MAX(c.last_invocation_at)                           AS last_invocation_at
+FROM governance.intake i
+JOIN application a ON a.id = i.application_id
+LEFT JOIN all_costs c ON c.intake_id = i.id
+GROUP BY i.id, i.code, a.name;
+
+
+-- ── v_intake_cost_drift ──────────────────────────────────────
+-- Joins envelope ↔ actuals; derives drift_pct and drift_status.
+-- drift_status:
+--   within        — actuals (rolling 365d) below envelope
+--   trending_over — trailing-90d annualised exceeds envelope, but
+--                   rolling-365d does not yet
+--   over          — rolling-365d already exceeds envelope
+CREATE OR REPLACE VIEW analytics.v_intake_cost_drift AS
+SELECT
+    e.intake_id                                          AS intake_id,
+    a.intake_code                                        AS intake_code,
+    a.application_code                                   AS application_code,
+    e.total_yearly_envelope_usd                          AS envelope_usd,
+    e.total_yearly_estimate_usd                          AS estimate_usd,
+    a.actual_yearly_usd                                  AS actual_yearly_usd,
+    a.actual_trailing_30d_usd                            AS actual_trailing_30d_usd,
+    a.actual_trailing_90d_usd                            AS actual_trailing_90d_usd,
+    -- 90d annualised: trailing-90d × (365/90).
+    (a.actual_trailing_90d_usd * 365.0 / 90.0)::numeric(14,2)
+                                                         AS actual_90d_annualised_usd,
+    CASE
+        WHEN e.total_yearly_envelope_usd IS NULL
+          OR e.total_yearly_envelope_usd = 0
+            THEN NULL
+        ELSE ((a.actual_yearly_usd - e.total_yearly_envelope_usd)
+              / e.total_yearly_envelope_usd * 100)::numeric(8,2)
+    END                                                  AS drift_pct,
+    CASE
+        WHEN a.actual_yearly_usd > e.total_yearly_envelope_usd
+            THEN 'over'
+        WHEN (a.actual_trailing_90d_usd * 365.0 / 90.0) > e.total_yearly_envelope_usd
+            THEN 'trending_over'
+        ELSE 'within'
+    END                                                  AS drift_status,
+    e.locked_at                                          AS locked_at,
+    e.locked_by                                          AS locked_by,
+    e.locked_role::text                                  AS locked_role,
+    a.realized_entity_count                              AS realized_entity_count,
+    a.last_invocation_at                                 AS last_invocation_at
+FROM governance.intake_cost_envelope e
+JOIN analytics.v_intake_actuals a ON a.intake_id = e.intake_id;

@@ -41,8 +41,11 @@ from verity.web.middleware.persona import (
     ACTION_EDIT_IMPACT_ASSESSMENT,
     ACTION_EDIT_INTAKE,
     ACTION_EDIT_PLAN,
+    ACTION_EDIT_PLAN_ESTIMATE,
     ACTION_EDIT_REQUIREMENT,
+    ACTION_EDIT_ROI_ASSESSMENT,
     ACTION_GENERATE_PLAN,
+    ACTION_LOCK_ENVELOPE,
     ACTION_REALIZE_PLAN,
     ACTION_SIGNOFF,
     ACTION_TRIAGE_INTAKE,
@@ -331,15 +334,45 @@ def register_intake_studio_routes(router: APIRouter, verity, templates: Jinja2Te
         # branch toggled by these params; permission is checked at
         # render time so a user without the right persona never sees
         # the edit form.
-        edit: str = "",            # "1" → overview tab in edit mode
-        edit_req: str = "",        # "{req_code}" → that requirement row in edit mode
-        edit_plan: str = "",       # "{plan_id}" → that plan row in edit mode
+        edit: str = "",                # "1" → overview tab in edit mode
+        edit_req: str = "",            # "{req_code}" → that requirement row in edit mode
+        edit_plan: str = "",           # "{plan_id}" → that plan row in edit mode
+        # Phase D query params.
+        show_estimate: str = "",       # "{plan_id}" → expand sizing card on Plan tab
+        edit_roi: str = "",            # "1" → edit active ROI scenario on Overview
+        new_roi: str = "",             # "1" → blank-form new ROI scenario on Overview
     ):
         await verity.ensure_connected()
         intake = await verity.intake.get_intake_by_code(app_code, intake_code)
         if not intake:
             raise HTTPException(404, f"Intake '{app_code}/{intake_code}' not found")
         intake_id = intake["id"]
+
+        # Phase D — pull cost / ROI / drift data. Order matters:
+        #   1. Active estimate per plan row (drives the sub-row rendering).
+        #   2. All scenarios per plan row (drives the chips).
+        #   3. Cost summary (drives the envelope-header strip).
+        #   4. Drift (drives the drift card; envelope_usd is None when
+        #      the envelope hasn't been locked yet — partial fallback).
+        #   5. ROI scenarios + active scenario (drives the business-case card).
+        plan_rows = await verity.intake.list_plan_rows(intake_id)
+        plan_estimates: dict[str, dict] = {}
+        plan_estimates_all: dict[str, list[dict]] = {}
+        for p in plan_rows:
+            pid = str(p["id"])
+            scenarios = await verity.intake.list_plan_estimates(pid)
+            plan_estimates_all[pid] = scenarios
+            active = next((s for s in scenarios if s["is_active"]), None)
+            if active:
+                plan_estimates[pid] = active
+
+        cost_summary = await verity.intake.compute_intake_cost_summary(intake_id)
+        drift        = await verity.intake.compute_actual_drift(intake_id)
+        active_models = await verity.intake.list_active_models()
+
+        roi_scenarios = await verity.intake.list_roi_assessments(intake_id)
+        active_roi    = next((r for r in roi_scenarios if r["is_active"]), None)
+
         return _render(
             templates, request, "studio/intake_detail.html",
             active_mode="intake",
@@ -350,11 +383,22 @@ def register_intake_studio_routes(router: APIRouter, verity, templates: Jinja2Te
             edit_plan_id=edit_plan or "",
             requirements=await verity.intake.list_requirements(intake_id),
             entity_links=await verity.intake.list_entity_links(intake_id),
-            plan=await verity.intake.list_plan_rows(intake_id),
+            plan=plan_rows,
             impact=await verity.intake.get_impact_assessment(intake_id),
             approvals=await verity.intake.list_approval_requests(intake_id),
             REQUIRED_ROLES_BY_RISK_TIER=REQUIRED_ROLES_BY_RISK_TIER,
             workflow_steps=_intake_workflow_steps(intake),
+            # Phase D context.
+            plan_estimates=plan_estimates,
+            plan_estimates_all=plan_estimates_all,
+            cost_summary=cost_summary,
+            drift=drift,
+            active_models=active_models,
+            roi_scenarios=roi_scenarios,
+            active_roi=active_roi,
+            show_estimate_id=show_estimate or "",
+            edit_roi=(edit_roi == "1"),
+            new_roi=(new_roi == "1"),
         )
 
     # ── EDIT POSTS ────────────────────────────────────────────
@@ -789,6 +833,278 @@ def register_intake_studio_routes(router: APIRouter, verity, templates: Jinja2Te
             raise HTTPException(400, str(exc))
         return RedirectResponse(
             url=f"/studio/intake/{app_code}/{intake_code}?tab=plan", status_code=303,
+        )
+
+    # ════════════════════════════════════════════════════════════
+    # PHASE D — BUSINESS CASE ENVELOPE (cost + ROI)
+    # ════════════════════════════════════════════════════════════
+    # Form-handling routes that drive the sizing card on the Plan tab,
+    # the Business Case card on the Overview tab, and the manual
+    # envelope re-lock. All routes redirect back to the detail page
+    # at the appropriate tab so the page reflects the new state.
+
+    def _decimal_or_none(s: str):
+        """Form fields arrive as strings; '' means the user blanked the
+        field. Returning None makes Postgres write NULL (rather than 0
+        or '0.00' which would distort downstream math)."""
+        from decimal import Decimal, InvalidOperation
+        if s is None or s == "":
+            return None
+        try:
+            return Decimal(s)
+        except InvalidOperation:
+            return None
+
+    def _int_or_none(s: str):
+        if s is None or s == "":
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+
+    # ── PLAN ESTIMATE: create / update sizing scenario ─────────
+
+    @router.post(
+        "/intake/{app_code}/{intake_code}/plan/{plan_id}/estimates/save",
+        response_class=HTMLResponse,
+    )
+    @router.post(
+        "/intake/{app_code}/{intake_code}/plan/{plan_id}/estimates/{estimate_id}/save",
+        response_class=HTMLResponse,
+    )
+    async def plan_estimate_save(
+        request: Request,
+        app_code: str,
+        intake_code: str,
+        plan_id: str,
+        estimate_id: Optional[str] = None,
+        scenario_label: str = Form("expected"),
+        proposed_model_id: str = Form(""),
+        purpose_text: str = Form(""),
+        expected_input_size_tokens: str = Form(""),
+        expected_output_size_tokens: str = Form(""),
+        expected_invocations_per_year: str = Form(""),
+        peak_multiplier: str = Form("1.00"),
+        seasonality_pattern_text: str = Form(""),
+        expected_tool_call_count: str = Form("0"),
+    ):
+        """Create or update an estimate scenario. Without estimate_id
+        in the path, a new scenario is inserted (auto-activated). With
+        estimate_id, the assumptions are updated and the row is
+        recomputed.
+        """
+        _check_action(request, ACTION_EDIT_PLAN_ESTIMATE)
+        await verity.ensure_connected()
+        persona = _persona_or_default(request)
+        try:
+            await verity.intake.upsert_plan_estimate(
+                plan_id,
+                estimate_id=estimate_id or None,
+                scenario_label=scenario_label,
+                proposed_model_id=(proposed_model_id or None),
+                purpose_text=(purpose_text or None),
+                expected_input_size_tokens=_int_or_none(expected_input_size_tokens),
+                expected_output_size_tokens=_int_or_none(expected_output_size_tokens),
+                expected_invocations_per_year=_int_or_none(expected_invocations_per_year),
+                peak_multiplier=_decimal_or_none(peak_multiplier),
+                seasonality_pattern_text=(seasonality_pattern_text or None),
+                expected_tool_call_count=int(expected_tool_call_count or 0),
+                make_active=True,
+                created_by=persona.value,
+                acting_as_role=persona,
+            )
+        except Exception as exc:
+            logger.exception("plan_estimate_save failed")
+            raise HTTPException(400, str(exc))
+        return RedirectResponse(
+            url=f"/studio/intake/{app_code}/{intake_code}?tab=plan",
+            status_code=303,
+        )
+
+    @router.post(
+        "/intake/{app_code}/{intake_code}/plan/{plan_id}/estimates/{estimate_id}/activate",
+        response_class=HTMLResponse,
+    )
+    async def plan_estimate_activate(
+        request: Request, app_code: str, intake_code: str,
+        plan_id: str, estimate_id: str,
+    ):
+        _check_action(request, ACTION_EDIT_PLAN_ESTIMATE)
+        await verity.ensure_connected()
+        await verity.intake.activate_plan_estimate(plan_id, estimate_id)
+        return RedirectResponse(
+            url=f"/studio/intake/{app_code}/{intake_code}?tab=plan&show_estimate={plan_id}",
+            status_code=303,
+        )
+
+    @router.post(
+        "/intake/{app_code}/{intake_code}/plan/{plan_id}/estimates/{estimate_id}/override",
+        response_class=HTMLResponse,
+    )
+    async def plan_estimate_override(
+        request: Request, app_code: str, intake_code: str,
+        plan_id: str, estimate_id: str,
+        override_usd: str = Form(""),
+        explanation: str = Form(""),
+        clear: str = Form(""),
+    ):
+        """Set or clear the manual yearly-cost override.
+
+        ``clear=1`` (from the secondary "Clear override" button) wipes
+        both fields. Otherwise both must be present together; the
+        service enforces the same invariant the DB CHECK does.
+        """
+        _check_action(request, ACTION_EDIT_PLAN_ESTIMATE)
+        await verity.ensure_connected()
+        if clear == "1":
+            await verity.intake.set_plan_estimate_override(
+                estimate_id, override_usd=None, explanation=None,
+            )
+        else:
+            try:
+                await verity.intake.set_plan_estimate_override(
+                    estimate_id,
+                    override_usd=_decimal_or_none(override_usd),
+                    explanation=(explanation or None),
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
+        return RedirectResponse(
+            url=f"/studio/intake/{app_code}/{intake_code}?tab=plan&show_estimate={plan_id}",
+            status_code=303,
+        )
+
+    # ── ROI ASSESSMENT: create / update / activate ─────────────
+
+    @router.post(
+        "/intake/{app_code}/{intake_code}/roi/save",
+        response_class=HTMLResponse,
+    )
+    @router.post(
+        "/intake/{app_code}/{intake_code}/roi/{roi_id}/save",
+        response_class=HTMLResponse,
+    )
+    async def roi_save(
+        request: Request,
+        app_code: str,
+        intake_code: str,
+        roi_id: Optional[str] = None,
+        scenario_label: str = Form("expected"),
+        scenario_notes: str = Form(""),
+        labor_hours_saved_per_year: str = Form(""),
+        loaded_labor_cost_per_hour_usd: str = Form(""),
+        annual_premium_in_scope_usd: str = Form(""),
+        loss_ratio_improvement_pp: str = Form(""),
+        submission_volume_per_year: str = Form(""),
+        bind_rate_uplift_pp: str = Form(""),
+        avg_premium_per_bound_usd: str = Form(""),
+        risk_avoidance_yearly_usd: str = Form(""),
+        risk_avoidance_basis: str = Form(""),
+        other_benefit_label: str = Form(""),
+        other_benefit_yearly_usd: str = Form(""),
+        ai_spend_basis: str = Form("cost_envelope"),
+        ai_spend_yearly_usd: str = Form(""),
+        hitl_oversight_fte: str = Form(""),
+        hitl_loaded_cost_per_fte_usd: str = Form(""),
+        infrastructure_yearly_usd: str = Form(""),
+        build_cost_one_time_usd: str = Form(""),
+        horizon_years: str = Form("3.0"),
+        discount_rate_pct: str = Form("10.00"),
+    ):
+        """Create or update an ROI scenario, then recompute. New rows
+        are auto-activated; updating an existing scenario keeps its
+        active state."""
+        _check_action(request, ACTION_EDIT_ROI_ASSESSMENT)
+        await verity.ensure_connected()
+        persona = _persona_or_default(request)
+        intake = await verity.intake.get_intake_by_code(app_code, intake_code)
+        if not intake:
+            raise HTTPException(404, "Intake not found")
+        try:
+            await verity.intake.upsert_roi_assessment(
+                intake["id"],
+                roi_id=roi_id or None,
+                scenario_label=scenario_label,
+                scenario_notes=(scenario_notes or None),
+                labor_hours_saved_per_year=_decimal_or_none(labor_hours_saved_per_year),
+                loaded_labor_cost_per_hour_usd=_decimal_or_none(loaded_labor_cost_per_hour_usd),
+                annual_premium_in_scope_usd=_decimal_or_none(annual_premium_in_scope_usd),
+                loss_ratio_improvement_pp=_decimal_or_none(loss_ratio_improvement_pp),
+                submission_volume_per_year=_int_or_none(submission_volume_per_year),
+                bind_rate_uplift_pp=_decimal_or_none(bind_rate_uplift_pp),
+                avg_premium_per_bound_usd=_decimal_or_none(avg_premium_per_bound_usd),
+                risk_avoidance_yearly_usd=_decimal_or_none(risk_avoidance_yearly_usd),
+                risk_avoidance_basis=(risk_avoidance_basis or None),
+                other_benefit_label=(other_benefit_label or None),
+                other_benefit_yearly_usd=_decimal_or_none(other_benefit_yearly_usd),
+                ai_spend_basis=ai_spend_basis or "cost_envelope",
+                ai_spend_yearly_usd=_decimal_or_none(ai_spend_yearly_usd),
+                hitl_oversight_fte=_decimal_or_none(hitl_oversight_fte),
+                hitl_loaded_cost_per_fte_usd=_decimal_or_none(hitl_loaded_cost_per_fte_usd),
+                infrastructure_yearly_usd=_decimal_or_none(infrastructure_yearly_usd),
+                build_cost_one_time_usd=_decimal_or_none(build_cost_one_time_usd),
+                horizon_years=_decimal_or_none(horizon_years),
+                discount_rate_pct=_decimal_or_none(discount_rate_pct),
+                make_active=True,
+                created_by=persona.value,
+                acting_as_role=persona,
+            )
+        except Exception as exc:
+            logger.exception("roi_save failed")
+            raise HTTPException(400, str(exc))
+        return RedirectResponse(
+            url=f"/studio/intake/{app_code}/{intake_code}?tab=overview",
+            status_code=303,
+        )
+
+    @router.post(
+        "/intake/{app_code}/{intake_code}/roi/{roi_id}/activate",
+        response_class=HTMLResponse,
+    )
+    async def roi_activate(
+        request: Request, app_code: str, intake_code: str, roi_id: str,
+    ):
+        _check_action(request, ACTION_EDIT_ROI_ASSESSMENT)
+        await verity.ensure_connected()
+        intake = await verity.intake.get_intake_by_code(app_code, intake_code)
+        if not intake:
+            raise HTTPException(404, "Intake not found")
+        await verity.intake.activate_roi(intake["id"], roi_id)
+        return RedirectResponse(
+            url=f"/studio/intake/{app_code}/{intake_code}?tab=overview",
+            status_code=303,
+        )
+
+    # ── COST ENVELOPE: manual re-lock ──────────────────────────
+
+    @router.post(
+        "/intake/{app_code}/{intake_code}/lock-envelope",
+        response_class=HTMLResponse,
+    )
+    async def lock_envelope(
+        request: Request, app_code: str, intake_code: str,
+    ):
+        """Manual envelope (re-)lock. Auto-lock at intake approval
+        already calls IntakeService.lock_cost_envelope; this route is
+        for cases where envelope auto-lock refused (missing rows) and
+        the user has now filled in the missing sizing.
+        """
+        _check_action(request, ACTION_LOCK_ENVELOPE)
+        await verity.ensure_connected()
+        persona = _persona_or_default(request)
+        intake = await verity.intake.get_intake_by_code(app_code, intake_code)
+        if not intake:
+            raise HTTPException(404, "Intake not found")
+        await verity.intake.lock_cost_envelope(
+            intake["id"],
+            locked_by=persona.value,
+            locked_role=persona,
+            notes="manually re-locked from Studio",
+        )
+        return RedirectResponse(
+            url=f"/studio/intake/{app_code}/{intake_code}?tab=plan",
+            status_code=303,
         )
 
     # ── GOVERNANCE DASHBOARD ───────────────────────────────────

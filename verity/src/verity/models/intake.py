@@ -12,6 +12,7 @@ See docs/architecture/governance-intake.md for the design contract.
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Optional
 from uuid import UUID
@@ -396,3 +397,308 @@ class PromotionGateResult(BaseModel):
     allowed: bool
     reasons: list[str] = Field(default_factory=list)
     linked_intakes: list[UUID] = Field(default_factory=list)
+
+
+# ====================================================================
+# PHASE D — BUSINESS CASE ENVELOPE (cost + ROI)
+# ====================================================================
+# See docs/architecture/governance-intake.md § Phase D.
+#
+# Estimate scenarios are children of plan rows (one or many; exactly
+# one ``is_active=True``). ROI assessments are children of intakes
+# with the same scenario pattern. ``intake_cost_envelope`` is the
+# locked spend cap, one row per intake.
+
+
+class PlanEstimate(BaseModel):
+    """One scenario for a plan row's cost forecast.
+
+    Multiple scenarios per plan row are allowed (best / expected /
+    worst / freeform); the partial unique index in the schema enforces
+    exactly one with ``is_active=True``. The active row's effective
+    yearly cost (override or formula) feeds the intake cost envelope.
+    """
+    id: UUID
+    plan_id: UUID
+
+    # Scenario identity.
+    scenario_label: str = "expected"
+    scenario_notes: Optional[str] = None
+
+    # Assumptions — author-supplied.
+    proposed_model_id: Optional[UUID] = None
+    purpose_text: Optional[str] = None
+    expected_input_size_tokens: Optional[int] = None
+    expected_output_size_tokens: Optional[int] = None
+    expected_invocations_per_year: Optional[int] = None
+    peak_multiplier: Decimal = Decimal("1.00")
+    seasonality_pattern_text: Optional[str] = None
+    expected_tool_call_count: int = 0
+    expected_input_file: bool = False
+    expected_input_file_avg_kb: Optional[int] = None
+    expected_input_file_max_kb: Optional[int] = None
+
+    # Derived — set by IntakeService.compute_plan_estimate.
+    cost_estimate_per_invocation_usd: Optional[Decimal] = None
+    cost_estimate_yearly_usd: Optional[Decimal] = None
+    estimate_basis: Optional[dict[str, Any]] = None
+
+    # Override (mutually present with explanation).
+    cost_override_yearly_usd: Optional[Decimal] = None
+    cost_override_explanation: Optional[str] = None
+
+    # Activation + audit.
+    is_active: bool = True
+    created_by: str
+    acting_as_role: Optional[StudioRole] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class PlanEstimateCreate(BaseModel):
+    """Author-supplied fields for creating a new estimate scenario."""
+    scenario_label: str = "expected"
+    scenario_notes: Optional[str] = None
+    proposed_model_id: Optional[UUID] = None
+    purpose_text: Optional[str] = None
+    expected_input_size_tokens: Optional[int] = None
+    expected_output_size_tokens: Optional[int] = None
+    expected_invocations_per_year: Optional[int] = None
+    peak_multiplier: Decimal = Decimal("1.00")
+    seasonality_pattern_text: Optional[str] = None
+    expected_tool_call_count: int = 0
+    expected_input_file: bool = False
+    expected_input_file_avg_kb: Optional[int] = None
+    expected_input_file_max_kb: Optional[int] = None
+    make_active: bool = True
+
+
+class PlanEstimateUpdate(BaseModel):
+    """Mutable subset of PlanEstimate. Any field omitted is left as-is."""
+    scenario_label: Optional[str] = None
+    scenario_notes: Optional[str] = None
+    proposed_model_id: Optional[UUID] = None
+    purpose_text: Optional[str] = None
+    expected_input_size_tokens: Optional[int] = None
+    expected_output_size_tokens: Optional[int] = None
+    expected_invocations_per_year: Optional[int] = None
+    peak_multiplier: Optional[Decimal] = None
+    seasonality_pattern_text: Optional[str] = None
+    expected_tool_call_count: Optional[int] = None
+    expected_input_file: Optional[bool] = None
+    expected_input_file_avg_kb: Optional[int] = None
+    expected_input_file_max_kb: Optional[int] = None
+
+
+class EstimateOverrideUpdate(BaseModel):
+    """Set or clear the manual yearly-cost override for an estimate.
+
+    Clearing: send ``override_usd=None`` and ``explanation=None``.
+    The DB CHECK enforces both NULL or both NOT NULL; the service
+    layer validates the same shape before INSERT.
+    """
+    override_usd: Optional[Decimal] = None
+    explanation: Optional[str] = None
+
+
+class ROIAssessment(BaseModel):
+    """Intake-level business case scenario.
+
+    Forrester-TEI-adapted-for-P&C: benefit categories are labour
+    savings, loss-ratio improvement, premium uplift, risk avoidance,
+    and other. Cost categories pull from the cost envelope plus HITL
+    + infrastructure + one-time build. Derived metrics: net annual
+    benefit, payback months, NPV at horizon, ROI %.
+    """
+    id: UUID
+    intake_id: UUID
+
+    scenario_label: str = "expected"
+    scenario_notes: Optional[str] = None
+
+    # Benefit assumptions.
+    labor_hours_saved_per_year: Optional[Decimal] = None
+    loaded_labor_cost_per_hour_usd: Optional[Decimal] = None
+    annual_premium_in_scope_usd: Optional[Decimal] = None
+    loss_ratio_improvement_pp: Optional[Decimal] = None
+    submission_volume_per_year: Optional[int] = None
+    bind_rate_uplift_pp: Optional[Decimal] = None
+    avg_premium_per_bound_usd: Optional[Decimal] = None
+    risk_avoidance_yearly_usd: Optional[Decimal] = None
+    risk_avoidance_basis: Optional[str] = None
+    other_benefit_label: Optional[str] = None
+    other_benefit_yearly_usd: Optional[Decimal] = None
+
+    # Cost assumptions.
+    ai_spend_yearly_usd: Optional[Decimal] = None
+    ai_spend_basis: str = "cost_envelope"  # cost_envelope | manual_override
+    hitl_oversight_fte: Optional[Decimal] = None
+    hitl_loaded_cost_per_fte_usd: Optional[Decimal] = None
+    infrastructure_yearly_usd: Optional[Decimal] = None
+    build_cost_one_time_usd: Optional[Decimal] = None
+
+    # Framing.
+    horizon_years: Decimal = Decimal("3.0")
+    discount_rate_pct: Decimal = Decimal("10.00")
+
+    # Derived.
+    labor_savings_yearly_usd: Optional[Decimal] = None
+    loss_ratio_savings_yearly_usd: Optional[Decimal] = None
+    premium_uplift_yearly_usd: Optional[Decimal] = None
+    total_benefit_yearly_usd: Optional[Decimal] = None
+    total_run_cost_yearly_usd: Optional[Decimal] = None
+    net_annual_benefit_usd: Optional[Decimal] = None
+    payback_period_months: Optional[Decimal] = None
+    npv_horizon_usd: Optional[Decimal] = None
+    roi_pct: Optional[Decimal] = None
+
+    # Activation + lock.
+    is_active: bool = True
+    locked_at: Optional[datetime] = None
+    locked_by: Optional[str] = None
+    locked_role: Optional[StudioRole] = None
+    approval_request_id: Optional[UUID] = None
+
+    created_by: str
+    acting_as_role: Optional[StudioRole] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class ROIAssessmentCreate(BaseModel):
+    """Author-supplied fields for creating an ROI scenario."""
+    scenario_label: str = "expected"
+    scenario_notes: Optional[str] = None
+
+    labor_hours_saved_per_year: Optional[Decimal] = None
+    loaded_labor_cost_per_hour_usd: Optional[Decimal] = None
+    annual_premium_in_scope_usd: Optional[Decimal] = None
+    loss_ratio_improvement_pp: Optional[Decimal] = None
+    submission_volume_per_year: Optional[int] = None
+    bind_rate_uplift_pp: Optional[Decimal] = None
+    avg_premium_per_bound_usd: Optional[Decimal] = None
+    risk_avoidance_yearly_usd: Optional[Decimal] = None
+    risk_avoidance_basis: Optional[str] = None
+    other_benefit_label: Optional[str] = None
+    other_benefit_yearly_usd: Optional[Decimal] = None
+
+    ai_spend_yearly_usd: Optional[Decimal] = None
+    ai_spend_basis: str = "cost_envelope"
+    hitl_oversight_fte: Optional[Decimal] = None
+    hitl_loaded_cost_per_fte_usd: Optional[Decimal] = None
+    infrastructure_yearly_usd: Optional[Decimal] = None
+    build_cost_one_time_usd: Optional[Decimal] = None
+
+    horizon_years: Decimal = Decimal("3.0")
+    discount_rate_pct: Decimal = Decimal("10.00")
+
+    make_active: bool = True
+
+
+class ROIAssessmentUpdate(BaseModel):
+    """Mutable subset of ROIAssessment. Any field omitted is left as-is."""
+    scenario_label: Optional[str] = None
+    scenario_notes: Optional[str] = None
+
+    labor_hours_saved_per_year: Optional[Decimal] = None
+    loaded_labor_cost_per_hour_usd: Optional[Decimal] = None
+    annual_premium_in_scope_usd: Optional[Decimal] = None
+    loss_ratio_improvement_pp: Optional[Decimal] = None
+    submission_volume_per_year: Optional[int] = None
+    bind_rate_uplift_pp: Optional[Decimal] = None
+    avg_premium_per_bound_usd: Optional[Decimal] = None
+    risk_avoidance_yearly_usd: Optional[Decimal] = None
+    risk_avoidance_basis: Optional[str] = None
+    other_benefit_label: Optional[str] = None
+    other_benefit_yearly_usd: Optional[Decimal] = None
+
+    ai_spend_yearly_usd: Optional[Decimal] = None
+    ai_spend_basis: Optional[str] = None
+    hitl_oversight_fte: Optional[Decimal] = None
+    hitl_loaded_cost_per_fte_usd: Optional[Decimal] = None
+    infrastructure_yearly_usd: Optional[Decimal] = None
+    build_cost_one_time_usd: Optional[Decimal] = None
+
+    horizon_years: Optional[Decimal] = None
+    discount_rate_pct: Optional[Decimal] = None
+
+
+class CostEnvelope(BaseModel):
+    """Locked spend cap for an intake (one row per intake)."""
+    id: UUID
+    intake_id: UUID
+    total_yearly_estimate_usd: Decimal
+    upside_pct: Decimal = Decimal("20.00")
+    total_yearly_envelope_usd: Decimal
+    any_row_override: bool = False
+    locked_at: datetime
+    locked_by: str
+    locked_role: StudioRole
+    approval_request_id: Optional[UUID] = None
+    notes: Optional[str] = None
+
+
+class CostEnvelopeSummary(BaseModel):
+    """Result of IntakeService.compute_intake_cost_summary.
+
+    Pre-lock view of an intake's cost picture: per-row roll-up,
+    ``locked`` is True once an envelope row exists. ``missing_row_codes``
+    lists plan rows that have no active estimate AND no override —
+    these block envelope lock.
+    """
+    intake_id: UUID
+    total_estimate_usd: Decimal
+    upside_pct: Decimal = Decimal("20.00")
+    total_envelope_usd: Decimal
+    any_override: bool = False
+    missing_row_codes: list[str] = Field(default_factory=list)
+    locked: bool = False
+    locked_envelope: Optional[CostEnvelope] = None
+
+
+class CostDriftEntityBreakdown(BaseModel):
+    """Per-realized-entity breakdown for the drift card."""
+    plan_id: UUID
+    proposed_kind: str
+    proposed_name: str
+    realized_entity_id: UUID
+    yearly_usd: Decimal
+    trailing_30d_usd: Decimal
+    trailing_90d_usd: Decimal
+    last_invocation_at: Optional[datetime] = None
+
+
+class CostDrift(BaseModel):
+    """Output of IntakeService.compute_actual_drift — one drift row
+    plus a per-realized-entity breakdown.
+    """
+    intake_id: UUID
+    intake_code: str
+    application_code: Optional[str] = None
+    envelope_usd: Optional[Decimal] = None
+    estimate_usd: Optional[Decimal] = None
+    actual_yearly_usd: Decimal = Decimal("0")
+    actual_trailing_30d_usd: Decimal = Decimal("0")
+    actual_trailing_90d_usd: Decimal = Decimal("0")
+    actual_90d_annualised_usd: Decimal = Decimal("0")
+    drift_pct: Optional[Decimal] = None
+    drift_status: Optional[str] = None  # within | trending_over | over | None (no envelope yet)
+    locked_at: Optional[datetime] = None
+    locked_by: Optional[str] = None
+    locked_role: Optional[str] = None
+    realized_entity_count: int = 0
+    last_invocation_at: Optional[datetime] = None
+    breakdown: list[CostDriftEntityBreakdown] = Field(default_factory=list)
+
+
+class QuotaGuidance(BaseModel):
+    """Reverse-lookup result: realized agent/task → parent intake's envelope.
+
+    Returned by IntakeService.quota_guidance_for_entity. ``None`` when
+    the entity has no plan-row link or its parent intake has no
+    locked envelope.
+    """
+    intake_code: str
+    intake_envelope_usd: Decimal
+    plan_row_yearly_usd: Optional[Decimal] = None
+    peak_multiplier: Optional[Decimal] = None
