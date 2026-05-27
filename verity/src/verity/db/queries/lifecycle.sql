@@ -101,6 +101,10 @@ RETURNING id;
 
 
 -- name: create_approval_record
+-- Records one lifecycle transition. champion_confirmation_satisfied
+-- is true only when the caller has verified the author's deliberate
+-- champion-confirmation step (name typeback + acknowledgement
+-- checkbox); false for every other transition.
 INSERT INTO approval_record (
     entity_type, entity_version_id, gate_type,
     from_state, to_state,
@@ -108,7 +112,8 @@ INSERT INTO approval_record (
     staging_results_reviewed, ground_truth_reviewed,
     fairness_analysis_reviewed, shadow_metrics_reviewed,
     challenger_metrics_reviewed, model_card_reviewed,
-    similarity_flags_reviewed
+    similarity_flags_reviewed,
+    champion_confirmation_satisfied
 )
 VALUES (
     %(entity_type)s::entity_type, %(entity_version_id)s::uuid, %(gate_type)s,
@@ -117,7 +122,8 @@ VALUES (
     %(staging_results_reviewed)s, %(ground_truth_reviewed)s,
     %(fairness_analysis_reviewed)s, %(shadow_metrics_reviewed)s,
     %(challenger_metrics_reviewed)s, %(model_card_reviewed)s,
-    %(similarity_flags_reviewed)s
+    %(similarity_flags_reviewed)s,
+    %(champion_confirmation_satisfied)s
 )
 RETURNING id, approved_at;
 
@@ -127,6 +133,27 @@ SELECT * FROM approval_record
 WHERE entity_type = %(entity_type)s::entity_type
   AND entity_version_id = %(entity_version_id)s::uuid
 ORDER BY approved_at DESC;
+
+
+-- name: list_approvals_for_prompt_version
+-- Used by the Studio promote-action history strip on the prompt
+-- version detail card. Pinned to entity_type='prompt' and ordered
+-- chronologically (oldest first) so the strip renders in the order
+-- the promotions happened.
+SELECT
+    id,
+    gate_type,
+    from_state,
+    to_state,
+    approver_name,
+    approver_role,
+    rationale,
+    champion_confirmation_satisfied,
+    approved_at
+FROM approval_record
+WHERE entity_type = 'prompt'
+  AND entity_version_id = %(version_id)s::uuid
+ORDER BY approved_at ASC;
 
 
 -- name: get_current_champion_agent_version

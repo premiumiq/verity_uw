@@ -15,8 +15,8 @@
 
 ## Requirement Completeness
 
-- [ ] No [NEEDS CLARIFICATION] markers remain
-  - **Status**: 2 markers remain (FR-003 champion-confirmation form, FR-012 rationale persistence across dismiss/reopen). Both are tactical, within the 3-marker spec limit, and intentionally deferred to `/speckit-clarify` per the SpecKit flow.
+- [x] No [NEEDS CLARIFICATION] markers remain
+  - **Status (resolved 2026-05-20 via /speckit-clarify)**: Both prior markers settled. FR-003 → champion confirmation requires both name typeback and acknowledgement checkbox (spec § Clarifications Q2). FR-012 → rationale discarded on dismiss (Q3). Spec now has zero markers.
 - [x] Requirements are testable and unambiguous (FR-001 through FR-012 each phrase a verifiable behavior)
 - [x] Success criteria are measurable (SC-001 through SC-006 carry concrete metrics or pass/fail conditions)
 - [x] Success criteria are technology-agnostic (no implementation details — no mention of HTMX, FastAPI, route paths, modal libraries, etc.)

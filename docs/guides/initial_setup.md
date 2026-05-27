@@ -25,6 +25,14 @@ The `docker-compose.yml` also defines a **minio-setup** service. This is a one-s
 - Python 3.12+ installed
 - The `.env` file at project root with your `ANTHROPIC_API_KEY`
 
+### Optional environment variables
+
+- `STUDIO_AUTHOR_NAME` — the human name recorded on every Studio-driven
+  lifecycle promotion (appears in the audit record's `approver_name`
+  field and in the Studio history strip). Defaults to the literal
+  string `"single-user-mode"` when unset. Goes away when proper
+  per-user authentication lands.
+
 ---
 
 ## Step 1: Start PostgreSQL and MinIO

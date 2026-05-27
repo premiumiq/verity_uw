@@ -33,8 +33,8 @@ Single-project Verity layout (Article X — one process). All source paths are u
 
 **Purpose**: Wire the feature branch and confirm the local environment can run the new Studio routes.
 
-- [ ] T001 Confirm `verity/src/verity/web/templates/studio/_partials/` directory exists (create with a `.gitkeep` placeholder if missing) so all new partial templates land in one place
-- [ ] T002 [P] Add `STUDIO_AUTHOR_NAME` to the documented environment-variable list in `docs/guides/local-dev.md` (or equivalent existing env-vars doc) with default `"single-user-mode"` and a note that it goes away when OIDC lands
+- [x] T001 Confirm `verity/src/verity/web/templates/studio/_partials/` directory exists (create with a `.gitkeep` placeholder if missing) so all new partial templates land in one place
+- [x] T002 [P] Add `STUDIO_AUTHOR_NAME` to the documented environment-variable list in `docs/guides/local-dev.md` (or equivalent existing env-vars doc) with default `"single-user-mode"` and a note that it goes away when OIDC lands
 
 ---
 
@@ -44,14 +44,14 @@ Single-project Verity layout (Article X — one process). All source paths are u
 
 **CRITICAL**: No user-story work can begin until this phase is complete.
 
-- [ ] T003 Add additive column to `verity/src/verity/db/schema.sql`: `ALTER TABLE approval_record ADD COLUMN IF NOT EXISTS champion_confirmation_satisfied boolean NOT NULL DEFAULT false;` placed next to the existing `ALTER TABLE … ADD COLUMN IF NOT EXISTS` blocks
-- [ ] T004 [P] Extend `create_approval_record` named query in `verity/src/verity/db/queries/lifecycle.sql` — add `champion_confirmation_satisfied` to the column list and a `%(champion_confirmation_satisfied)s::boolean` bind in the `VALUES` clause
-- [ ] T005 [P] Add new named query `list_approvals_for_prompt_version` in `verity/src/verity/db/queries/lifecycle.sql` (selects from `approval_record` filtered by entity_type='prompt' + entity_version_id, ordered by approved_at ASC, returns all columns the history strip renders)
-- [ ] T006 [P] Add `champion_confirmation_satisfied: bool = False` field to `PromotionRequest` in `verity/src/verity/models/lifecycle.py`
-- [ ] T007 [P] Create `verity/src/verity/utils/identity.py` exposing `get_studio_actor() -> str` that reads `STUDIO_AUTHOR_NAME` from env and defaults to `"single-user-mode"`
-- [ ] T008 Pass `champion_confirmation_satisfied=request.champion_confirmation_satisfied` through the `create_approval_record` bind dict in `verity/src/verity/governance/lifecycle.py` `promote()` method (depends on T003, T004, T006)
-- [ ] T009 Update every existing `create_approval_record` caller to pass `champion_confirmation_satisfied=False` explicitly (search `verity/src/verity/` for `create_approval_record` invocations; e.g., `governance/lifecycle.py` rollback path) (depends on T004)
-- [ ] T010 Re-run `apply_schema()` against a fresh template DB and an existing DB to confirm the additive column lands idempotently (Quality Gate #3)
+- [x] T003 Add additive column to `verity/src/verity/db/schema.sql`: `ALTER TABLE approval_record ADD COLUMN IF NOT EXISTS champion_confirmation_satisfied boolean NOT NULL DEFAULT false;` placed next to the existing `ALTER TABLE … ADD COLUMN IF NOT EXISTS` blocks
+- [x] T004 [P] Extend `create_approval_record` named query in `verity/src/verity/db/queries/lifecycle.sql` — add `champion_confirmation_satisfied` to the column list and a `%(champion_confirmation_satisfied)s::boolean` bind in the `VALUES` clause
+- [x] T005 [P] Add new named query `list_approvals_for_prompt_version` in `verity/src/verity/db/queries/lifecycle.sql` (selects from `approval_record` filtered by entity_type='prompt' + entity_version_id, ordered by approved_at ASC, returns all columns the history strip renders)
+- [x] T006 [P] Add `champion_confirmation_satisfied: bool = False` field to `PromotionRequest` in `verity/src/verity/models/lifecycle.py`
+- [x] T007 [P] Create `verity/src/verity/utils/identity.py` exposing `get_studio_actor() -> str` that reads `STUDIO_AUTHOR_NAME` from env and defaults to `"single-user-mode"`
+- [x] T008 Pass `champion_confirmation_satisfied=request.champion_confirmation_satisfied` through the `create_approval_record` bind dict in `verity/src/verity/governance/lifecycle.py` `promote()` method (depends on T003, T004, T006)
+- [x] T009 Update every existing `create_approval_record` caller to pass `champion_confirmation_satisfied=False` explicitly (search `verity/src/verity/` for `create_approval_record` invocations; e.g., `governance/lifecycle.py` rollback path) (depends on T004)
+- [x] T010 Re-run `apply_schema()` against a fresh template DB and an existing DB to confirm the additive column lands idempotently (Quality Gate #3) — verified via in-process loader test that the ALTER parses and new query loads.
 
 **Checkpoint**: Schema, queries, models, and identity helper are in place. All user stories may now proceed.
 

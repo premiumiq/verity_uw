@@ -101,7 +101,10 @@ class Lifecycle:
         if target_state == LifecycleState.CHAMPION:
             await self._set_champion(entity_type, current, entity_version_id)
 
-        # 7. Create approval record
+        # 7. Create approval record. champion_confirmation_satisfied is
+        # propagated through from the caller; it is true only when the
+        # caller (currently the Studio promote route) verified the
+        # deliberate-confirmation step on a champion transition.
         approval = await self.db.execute_returning("create_approval_record", {
             "entity_type": entity_type.value,
             "entity_version_id": str(entity_version_id),
@@ -118,6 +121,7 @@ class Lifecycle:
             "challenger_metrics_reviewed": request.challenger_metrics_reviewed,
             "model_card_reviewed": request.model_card_reviewed,
             "similarity_flags_reviewed": request.similarity_flags_reviewed,
+            "champion_confirmation_satisfied": request.champion_confirmation_satisfied,
         })
 
         return {
@@ -158,7 +162,9 @@ class Lifecycle:
                 "version_id": str(entity_version_id),
             })
 
-        # Create approval record for rollback
+        # Create approval record for rollback. Rollback is not a
+        # champion promotion, so champion_confirmation_satisfied is
+        # always false on rollback rows.
         approval = await self.db.execute_returning("create_approval_record", {
             "entity_type": entity_type.value,
             "entity_version_id": str(entity_version_id),
@@ -175,6 +181,7 @@ class Lifecycle:
             "challenger_metrics_reviewed": False,
             "model_card_reviewed": False,
             "similarity_flags_reviewed": False,
+            "champion_confirmation_satisfied": False,
         })
 
         return {
