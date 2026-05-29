@@ -83,6 +83,10 @@ class PromotionRequest(BaseModel):
     challenger_metrics_reviewed: bool = False
     model_card_reviewed: bool = False
     similarity_flags_reviewed: bool = False
+    # True only when the caller (currently the Studio promote
+    # route) has verified the author's deliberate champion-
+    # confirmation step. Stays False for every other transition.
+    champion_confirmation_satisfied: bool = False
 
 
 class ApprovalRecord(BaseModel):

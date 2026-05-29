@@ -14,6 +14,7 @@ Studio renders HTML and uses HTMX for partial updates.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, Optional
 from uuid import UUID
 
@@ -21,8 +22,54 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from psycopg.errors import Error as PsycopgError
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from verity.models.lifecycle import EntityType, LifecycleState, PromotionRequest
+from verity.utils.identity import get_studio_actor
 
 logger = logging.getLogger(__name__)
+
+
+class StudioPromoteSubmit(BaseModel):
+    """Form body for the Studio promote-action POST.
+
+    Validates the inputs the author types in the dialog. Champion-
+    only fields (``champion_name_typed``, ``champion_acknowledgement``)
+    are required only when the target state is ``champion``; the
+    route handler enforces that conditional rule because the
+    standalone field validators here cannot see other field values
+    cheaply enough to be worthwhile.
+    """
+
+    target_state: LifecycleState
+    rationale: str
+    # Echoed from the version-detail page's hidden input so we can
+    # detect stale-writes per the optimistic-concurrency contract
+    # (constitution Article II). Optional in the model because legacy
+    # callers might not supply it, but the route requires it.
+    expected_updated_at: Optional[datetime] = None
+    # Champion-only fields. Defaulted so non-champion submits parse
+    # cleanly without them.
+    champion_name_typed: Optional[str] = None
+    champion_acknowledgement: bool = False
+
+    @field_validator("rationale")
+    @classmethod
+    def _rationale_min_length(cls, v: str) -> str:
+        """Reject rationales below the 10-char minimum (FR-004).
+
+        Trim outer whitespace before measuring — purely cosmetic
+        padding should not let a one-word rationale slip through.
+        Returns the trimmed value so downstream callers do not need
+        to re-strip it.
+        """
+        trimmed = (v or "").strip()
+        if len(trimmed) < 10:
+            raise ValueError(
+                "Rationale must be at least 10 characters "
+                "(after trimming whitespace).",
+            )
+        return trimmed
 
 
 def _render(
@@ -48,6 +95,29 @@ def _isoformat_or_empty(value: Any) -> str:
     return iso() if callable(iso) else str(value)
 
 
+def _first_validation_message(exc: Exception) -> Optional[str]:
+    """Extract the first human-readable message from a Pydantic
+    ``ValidationError``. Returns ``None`` for non-Pydantic exceptions
+    so callers can fall back to ``str(exc)``.
+
+    Pydantic v2's default repr is verbose; surfacing just the first
+    field's ``msg`` keeps the dialog tidy without losing the cause.
+    """
+    if not isinstance(exc, ValidationError):
+        return None
+    errors = exc.errors()
+    if not errors:
+        return None
+    first = errors[0]
+    msg = first.get("msg") or ""
+    # Pydantic prefixes user messages with "Value error, " when raised
+    # from a field validator. Strip it so the dialog reads cleanly.
+    prefix = "Value error, "
+    if msg.startswith(prefix):
+        msg = msg[len(prefix):]
+    return msg or None
+
+
 def create_studio_routes(verity, templates_dir: str) -> APIRouter:
     """Build the APIRouter for all Studio pages.
 
@@ -61,6 +131,14 @@ def create_studio_routes(verity, templates_dir: str) -> APIRouter:
     """
     router = APIRouter()
     templates = Jinja2Templates(directory=templates_dir)
+
+    # ── INTAKE MODE — governance use-case intake ────────────
+    # Defined in a sibling module to keep this file focused on the
+    # original Compose / Validate / Deploy / Govern routes. The
+    # function attaches its routes onto the same router, so the
+    # persona middleware mounted on the Studio sub-app applies.
+    from verity.web.studio_intake_routes import register_intake_studio_routes
+    register_intake_studio_routes(router, verity, templates)
 
     # ── ROOT REDIRECT ────────────────────────────────────────
     @router.get("/")
@@ -141,6 +219,27 @@ def create_studio_routes(verity, templates_dir: str) -> APIRouter:
         consumers = await verity.registry.get_entity_consumers(
             "prompt", prompt["id"],
         )
+
+        # Compute each version's legal promote targets and any gate-
+        # block reason. The detail template renders one button per
+        # entry; gate-blocked entries render disabled with the reason
+        # surfaced as a tooltip. Doing this server-side keeps the
+        # template free of business logic (Article III) and ensures
+        # the buttons displayed never disagree with the state machine.
+        for v in versions:
+            try:
+                current_state = LifecycleState(v["lifecycle_state"])
+            except (KeyError, ValueError):
+                v["_promote_targets"] = []
+                continue
+            targets: list[tuple[str, Optional[str]]] = []
+            for target_state in verity.lifecycle.legal_next_states(current_state):
+                block_reason = verity.lifecycle.gate_block_reason(
+                    EntityType.PROMPT, current_state, target_state, v,
+                )
+                targets.append((target_state.value, block_reason))
+            v["_promote_targets"] = targets
+
         return _render(
             templates, request, "studio/compose_prompt_detail.html",
             active_mode="compose",
@@ -319,6 +418,312 @@ def create_studio_routes(verity, templates_dir: str) -> APIRouter:
         # the right partial.
         return await _classify_save_failure(
             request, templates, verity, name, version_id,
+        )
+
+    # ── COMPOSE: PROMPT PROMOTE ACTION ───────────────────────
+    # Three routes that close the edit→promote half of the Studio
+    # authoring loop:
+    #   1. GET  …/promote-dialog?target=<state>   open the dialog
+    #   2. POST …/promote                          submit a promotion
+    #   3. GET  …/history-strip                    re-render the
+    #                                              version's audit
+    #                                              history strip
+    #
+    # All three call the in-process SDK directly (constitution
+    # Article X). The JSON API at /api/v1/lifecycle/* is untouched.
+
+    async def _load_prompt_and_version(
+        name: str, version_id: str,
+    ) -> tuple[Optional[dict], Optional[dict]]:
+        """Fetch parent prompt and the specific prompt_version row.
+
+        Returns (prompt, version) — either field is ``None`` when the
+        lookup failed, allowing route handlers to short-circuit with a
+        readable refusal partial instead of a 500.
+        """
+        prompt = await verity.registry.get_prompt_by_name(name)
+        if not prompt:
+            return None, None
+        version = await verity.db.fetch_one_raw(
+            """
+            SELECT *
+            FROM governance.prompt_version
+            WHERE id = %(id)s::uuid
+            """,
+            {"id": str(version_id)},
+        )
+        if not version or str(version["prompt_id"]) != str(prompt["id"]):
+            return prompt, None
+        return prompt, version
+
+    def _render_promote_error(
+        request: Request,
+        prompt: dict,
+        version: dict,
+        target_state: str,
+        error_message: str,
+        *,
+        prior_rationale: str = "",
+        is_stale_write: bool = False,
+    ):
+        """Render the error partial — DRY helper so every refusal path
+        shapes the response the same way."""
+        return _render(
+            templates, request,
+            "studio/_partials/promote_dialog_error.html",
+            prompt=prompt,
+            version=version,
+            target_state=target_state,
+            is_champion=(target_state == LifecycleState.CHAMPION.value),
+            updated_at_iso=_isoformat_or_empty(version.get("updated_at")),
+            prior_rationale=prior_rationale,
+            error_message=error_message,
+            is_stale_write=is_stale_write,
+        )
+
+    @router.get(
+        "/compose/prompts/{name}/versions/{version_id}/promote-dialog",
+        response_class=HTMLResponse,
+    )
+    async def compose_prompt_promote_dialog(
+        request: Request, name: str, version_id: str, target: str,
+    ):
+        """Open the promote-action dialog for one specific target state.
+
+        The dialog body is a partial that HTMX swaps into the page's
+        <dialog> shell. The target state must be a legal next state
+        for the version's current lifecycle_state — otherwise we
+        return the error partial with a clear refusal message.
+        """
+        await verity.ensure_connected()
+
+        prompt, version = await _load_prompt_and_version(name, version_id)
+        if not prompt or not version:
+            # Use a minimal stub so the error partial can render
+            # without crashing on missing keys.
+            stub_prompt = prompt or {"name": name}
+            stub_version = version or {"id": version_id, "lifecycle_state": "?"}
+            return _render_promote_error(
+                request, stub_prompt, stub_version, target,
+                "This version no longer exists. "
+                "Return to the prompt list and reload.",
+            )
+
+        # Validate that ``target`` is a legal next state from the
+        # current state. We never trust the query param alone — the
+        # button-render logic in the template only emits legal
+        # targets, but a forged URL must still be refused here.
+        current_state = LifecycleState(version["lifecycle_state"])
+        try:
+            target_state = LifecycleState(target)
+        except ValueError:
+            return _render_promote_error(
+                request, prompt, version, target,
+                f"{target!r} is not a recognized lifecycle state.",
+            )
+
+        legal = verity.lifecycle.legal_next_states(current_state)
+        if target_state not in legal:
+            return _render_promote_error(
+                request, prompt, version, target,
+                f"Cannot promote from {current_state.value} to "
+                f"{target_state.value} — the state machine does not "
+                f"allow that transition.",
+            )
+
+        return _render(
+            templates, request,
+            "studio/_partials/promote_dialog.html",
+            prompt=prompt,
+            version=version,
+            target_state=target_state.value,
+            is_champion=(target_state == LifecycleState.CHAMPION),
+            updated_at_iso=_isoformat_or_empty(version.get("updated_at")),
+        )
+
+    @router.post(
+        "/compose/prompts/{name}/versions/{version_id}/promote",
+        response_class=HTMLResponse,
+    )
+    async def compose_prompt_promote_submit(
+        request: Request, name: str, version_id: str,
+    ):
+        """Execute one promotion. Server-side authority for all guards.
+
+        Validates the submitted form, runs the optimistic-concurrency
+        check, optionally enforces the champion-confirmation step,
+        builds a ``PromotionRequest`` for the in-process SDK, and
+        triggers a full-page refresh on success so the new state and
+        the updated history strip are both visible without manual
+        reload (SC-003).
+        """
+        await verity.ensure_connected()
+
+        prompt, version = await _load_prompt_and_version(name, version_id)
+        if not prompt or not version:
+            stub_prompt = prompt or {"name": name}
+            stub_version = version or {"id": version_id, "lifecycle_state": "?"}
+            target_raw = (await request.form()).get("target_state", "")
+            return _render_promote_error(
+                request, stub_prompt, stub_version, str(target_raw),
+                "This version no longer exists. "
+                "Return to the prompt list and reload.",
+            )
+
+        form = await request.form()
+        target_raw = str(form.get("target_state", ""))
+
+        # Parse + validate the submitted body via the Pydantic model.
+        try:
+            submit = StudioPromoteSubmit(
+                target_state=LifecycleState(target_raw),
+                rationale=str(form.get("rationale", "")),
+                expected_updated_at=form.get("expected_updated_at") or None,
+                champion_name_typed=form.get("champion_name_typed") or None,
+                # HTML checkbox idiom: present with value "on" when
+                # ticked; absent otherwise.
+                champion_acknowledgement=(
+                    form.get("champion_acknowledgement") == "on"
+                ),
+            )
+        except (ValueError, ValidationError) as exc:
+            # Surface the first validation error directly — Pydantic
+            # error strings are already human-readable enough for the
+            # author.
+            msg = _first_validation_message(exc) or str(exc)
+            return _render_promote_error(
+                request, prompt, version, target_raw, msg,
+                prior_rationale=str(form.get("rationale", "")),
+            )
+
+        current_state = LifecycleState(version["lifecycle_state"])
+
+        # ── Optimistic-concurrency guard (Article II) runs FIRST.
+        # A stale stamp is the root cause of a concurrent-promotion
+        # conflict; checking it before the transition guard means the
+        # second writer sees a clear "reload" prompt rather than a
+        # confusing "invalid transition" error (the transition only
+        # looks invalid because their view is stale).
+        if submit.expected_updated_at is not None:
+            current_stamp = version.get("updated_at")
+            if current_stamp != submit.expected_updated_at:
+                return _render_promote_error(
+                    request, prompt, version, submit.target_state.value,
+                    "This version's state changed since you opened "
+                    "the dialog. Reload to see the latest entry "
+                    "before retrying.",
+                    prior_rationale=submit.rationale,
+                    is_stale_write=True,
+                )
+
+        # ── Legal-transition guard. The dialog only opens for legal
+        # targets, but a forged POST must still be refused.
+        legal = verity.lifecycle.legal_next_states(current_state)
+        if submit.target_state not in legal:
+            return _render_promote_error(
+                request, prompt, version, submit.target_state.value,
+                f"Cannot promote from {current_state.value} to "
+                f"{submit.target_state.value} — the state machine "
+                f"does not allow that transition.",
+                prior_rationale=submit.rationale,
+            )
+
+        # ── Champion-confirmation guard. The server is authoritative,
+        # not the wire flag. Even if a malicious caller posts
+        # ``champion_confirmation_satisfied=true`` we re-check the
+        # name typeback + acknowledgement here before setting the
+        # field on the outgoing PromotionRequest.
+        champion_confirmed = False
+        if submit.target_state == LifecycleState.CHAMPION:
+            typed = (submit.champion_name_typed or "").strip()
+            if typed != str(prompt["name"]):
+                return _render_promote_error(
+                    request, prompt, version, submit.target_state.value,
+                    "Champion promotion requires you to type the "
+                    "prompt's exact name back into the confirmation "
+                    "field (case-sensitive).",
+                    prior_rationale=submit.rationale,
+                )
+            if not submit.champion_acknowledgement:
+                return _render_promote_error(
+                    request, prompt, version, submit.target_state.value,
+                    "Champion promotion requires acknowledging the "
+                    "production-impact statement.",
+                    prior_rationale=submit.rationale,
+                )
+            champion_confirmed = True
+
+        # ── Build the SDK promotion request and hand off.
+        actor = get_studio_actor()
+        promotion_request = PromotionRequest(
+            target_state=submit.target_state,
+            approver_name=actor,
+            approver_role=None,
+            rationale=submit.rationale,
+            champion_confirmation_satisfied=champion_confirmed,
+        )
+
+        try:
+            await verity.lifecycle.promote(
+                entity_type=EntityType.PROMPT,
+                entity_version_id=UUID(str(version_id)),
+                request=promotion_request,
+            )
+        except (ValueError, PsycopgError) as exc:
+            # Lifecycle service refused (invalid transition, gate
+            # failure, intake gate, etc.). Surface the service's
+            # message verbatim — it is already written for humans.
+            return _render_promote_error(
+                request, prompt, version, submit.target_state.value,
+                str(exc),
+                prior_rationale=submit.rationale,
+            )
+
+        # ── Success. Trigger a full-page refresh so the version
+        # badge AND the audit history strip both reflect the new
+        # state without manual reload. HTMX honours `HX-Refresh:
+        # true` by reloading the current page.
+        return HTMLResponse(
+            "<!-- promote ok -->",
+            headers={"HX-Refresh": "true"},
+        )
+
+    @router.get(
+        "/compose/prompts/{name}/versions/{version_id}/history-strip",
+        response_class=HTMLResponse,
+    )
+    async def compose_prompt_history_strip(
+        request: Request, name: str, version_id: str,
+    ):
+        """Render the version's audit-history strip as a partial.
+
+        Used both by the initial detail-page render (as a server-side
+        include) and as the HTMX swap target after a successful
+        promote (SC-003). Returns an empty strip — not a "never
+        promoted" placeholder — when the version has no audit rows
+        (spec Story 3, Scenario 2).
+        """
+        await verity.ensure_connected()
+
+        prompt, version = await _load_prompt_and_version(name, version_id)
+        if not prompt or not version:
+            return HTMLResponse(
+                # Empty partial — caller's page handles the missing-
+                # version case at its own level.
+                "<!-- version not found -->",
+                status_code=200,
+            )
+
+        rows = await verity.db.fetch_all(
+            "list_approvals_for_prompt_version",
+            {"version_id": str(version_id)},
+        )
+        return _render(
+            templates, request,
+            "studio/_partials/promote_history_strip.html",
+            prompt=prompt,
+            version=version,
+            rows=rows,
         )
 
     # ── COMPOSE: INFERENCE CONFIGS ───────────────────────────

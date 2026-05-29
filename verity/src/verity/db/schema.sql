@@ -1925,6 +1925,16 @@ ALTER TABLE governance.prompt
 ALTER TABLE governance.prompt_version
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW();
 
+-- Champion-confirmation audit flag. Captures whether the author
+-- satisfied the deliberate-confirmation step (name typeback +
+-- acknowledgement checkbox) on promotions whose target state is
+-- `champion`. For every other transition the column is `false`.
+-- Audit-by-construction (constitution Article IX): the fact lives
+-- in a column, never encoded into rationale text.
+ALTER TABLE governance.approval_record
+    ADD COLUMN IF NOT EXISTS champion_confirmation_satisfied
+        BOOLEAN NOT NULL DEFAULT FALSE;
+
 
 -- ============================================================
 -- ENTITY CONSUMERS — reverse lookup view for "where-used"

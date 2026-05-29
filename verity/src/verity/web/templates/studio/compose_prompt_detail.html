@@ -13,6 +13,13 @@
 #}
 {% extends "studio/_base.html" %}
 
+{% block extra_head %}
+  {# Alpine.js drives the rationale-length + champion-confirmation
+     enable/disable state in the promote dialog. Tiny client-only
+     state per constitution Article III. #}
+  <script defer src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js"></script>
+{% endblock %}
+
 {% block title %}{{ prompt.name }} — Verity Studio{% endblock %}
 
 {% block breadcrumbs %}
@@ -69,27 +76,62 @@
                 </span>
             </h3>
 
-            <div>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end;">
                 {% if v.lifecycle_state == 'draft' %}
                     <a href="/studio/compose/prompts/{{ prompt.name }}/versions/{{ v.id }}/edit"
-                       style="padding: 6px 14px; background: var(--verity-blue-dark);
-                              color: white; text-decoration: none;
-                              border-radius: 3px; font-size: 0.85rem;">
+                       class="verity-btn verity-btn-primary">
                         Edit →
                     </a>
                 {% else %}
                     <form method="post"
                           action="/studio/compose/prompts/{{ prompt.name }}/versions/{{ v.id }}/clone-to-draft"
                           style="display: inline; margin: 0;">
-                        <button type="submit"
-                                style="padding: 6px 14px; background: var(--verity-blue-dark);
-                                       color: white; border: none;
-                                       border-radius: 3px; font-size: 0.85rem;
-                                       cursor: pointer;">
+                        <button type="submit" class="verity-btn verity-btn-primary">
                             Clone to Draft →
                         </button>
                     </form>
                 {% endif %}
+
+                {#
+                  One promote-action button per legal next state
+                  (spec clarification Q1). The route handler is
+                  authoritative; these buttons only emit *legal*
+                  targets, so a forged URL is still refused server-
+                  side. Disabled (gate-blocked) buttons keep the
+                  ``hx-get`` attribute removed so a click on a
+                  disabled button is a no-op, and surface the
+                  blocking reason as a title tooltip.
+                #}
+                {% for target, block_reason in v._promote_targets %}
+                    {% if block_reason %}
+                        <button type="button"
+                                class="verity-btn verity-btn-sm
+                                       {% if target == 'deprecated' %}verity-btn-deprecate{% else %}verity-btn-promote{% endif %}"
+                                disabled
+                                aria-disabled="true"
+                                title="{{ block_reason }}">
+                            {% if target == 'deprecated' %}
+                                Deprecate
+                            {% else %}
+                                Promote to {{ target }}
+                            {% endif %}
+                        </button>
+                    {% else %}
+                        <button type="button"
+                                class="verity-btn verity-btn-sm
+                                       {% if target == 'deprecated' %}verity-btn-deprecate{% else %}verity-btn-promote{% endif %}"
+                                hx-get="/studio/compose/prompts/{{ prompt.name }}/versions/{{ v.id }}/promote-dialog?target={{ target }}"
+                                hx-target="#promote-dialog-body"
+                                hx-swap="innerHTML"
+                                hx-on::after-request="document.querySelector('#promote-dialog').showModal()">
+                            {% if target == 'deprecated' %}
+                                Deprecate
+                            {% else %}
+                                Promote to {{ target }}
+                            {% endif %}
+                        </button>
+                    {% endif %}
+                {% endfor %}
             </div>
         </div>
 
@@ -127,6 +169,36 @@
     {% endfor %}
 {% else %}
 <p style="color: var(--verity-text-light);">No versions yet.</p>
+{% endif %}
+
+{#
+  Promote-dialog shell. The <dialog> element gets focus-trap and
+  Escape-to-close for free from the browser. HTMX swaps the dialog
+  body into #promote-dialog-body when a promote button is clicked.
+#}
+<dialog id="promote-dialog"
+        style="padding: 18px; border: 1px solid var(--verity-border);
+               border-radius: 6px; min-width: 380px; max-width: 540px;">
+  <div id="promote-dialog-body">
+    {# Replaced by the GET /promote-dialog route's partial. #}
+  </div>
+</dialog>
+
+{#
+  Audit history strip — currently rendered per-version. Loaded
+  on demand by HTMX rather than server-side hydrated so the
+  initial page load stays cheap; the strip refreshes after a
+  successful promote because the route returns HX-Refresh.
+#}
+{% if versions %}
+  {% for v in versions %}
+    <section id="history-strip-{{ v.id }}"
+             hx-get="/studio/compose/prompts/{{ prompt.name }}/versions/{{ v.id }}/history-strip"
+             hx-trigger="load"
+             hx-swap="outerHTML">
+      <!-- promote history strip loads here -->
+    </section>
+  {% endfor %}
 {% endif %}
 
 {% endblock %}

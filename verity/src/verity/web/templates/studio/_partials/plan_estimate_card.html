@@ -1,0 +1,263 @@
+{# Phase D — AI workload sizing card for one plan row.
+
+  Renders inside the Plan tab as a sub-row under the plan row.
+  Two modes:
+    - "summary" (default): one-line yearly $ + active scenario label,
+      plus an "Edit sizing" link that adds ?show_estimate={plan_id}
+      to the URL.
+    - "expanded" (when show_estimate matches plan_row.id): shows
+      scenario chips, the full assumption form, the computed numbers,
+      and the override slot.
+
+  Required context:
+    - intake               : dict (for URL building)
+    - plan_row             : dict
+    - active_estimate      : dict | None  -- the is_active scenario
+    - scenarios            : list[dict]   -- all scenarios for this plan row
+    - expanded             : bool         -- whether to show the full form
+    - models               : list[dict]   -- active models for the dropdown
+    - persona / is_action_allowed (passed via _render)
+#}
+
+{% set base_url = "/studio/intake/" ~ intake.application_code ~ "/" ~ intake.code %}
+{% set plan_id  = plan_row.id | string %}
+{% set est_id   = active_estimate.id | string if active_estimate else "" %}
+{% set yearly   = active_estimate.cost_estimate_yearly_usd if active_estimate else None %}
+{% set override = active_estimate.cost_override_yearly_usd if active_estimate else None %}
+{% set effective = override if override is not none else yearly %}
+{% set can_edit = is_action_allowed(persona, 'edit_plan_estimate') %}
+
+<tr class="border-t border-zinc-50 bg-zinc-50/40">
+  <td colspan="9" class="px-3 py-2">
+
+    {% if not expanded %}
+      {# ─── SUMMARY ROW ───────────────────────────────────────── #}
+      <div class="flex items-center justify-between text-xs">
+        <div class="flex items-center gap-3">
+          <span class="text-zinc-400 uppercase tracking-wider">Sizing</span>
+          {% if active_estimate %}
+            <span class="font-mono">
+              {% if effective is not none %}
+                ${{ '{:,.2f}'.format(effective | float) }}/yr
+              {% else %}
+                <span class="text-zinc-400">— not estimated</span>
+              {% endif %}
+            </span>
+            <span class="text-zinc-500">·</span>
+            <span class="text-zinc-500">scenario:
+              <span class="font-medium text-zinc-700">{{ active_estimate.scenario_label }}</span>
+            </span>
+            {% if override is not none %}
+              <span class="text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded text-[10px] uppercase">override</span>
+            {% endif %}
+          {% else %}
+            <span class="text-zinc-400">No sizing recorded</span>
+          {% endif %}
+        </div>
+        {% if can_edit %}
+          <a href="{{ base_url }}?tab=plan&show_estimate={{ plan_id }}"
+             class="text-blue-700 hover:underline">
+            {{ 'Edit sizing →' if active_estimate else 'Add sizing →' }}
+          </a>
+        {% endif %}
+      </div>
+
+    {% else %}
+      {# ─── EXPANDED CARD ─────────────────────────────────────── #}
+      <div class="border border-zinc-200 rounded bg-white p-4 space-y-4">
+
+        <div class="flex items-center justify-between">
+          <h4 class="text-sm font-semibold text-zinc-700">
+            AI workload sizing
+            <span class="text-zinc-500 font-normal text-xs ml-2">{{ plan_row.proposed_name }}</span>
+          </h4>
+          <a href="{{ base_url }}?tab=plan"
+             class="text-xs text-zinc-500 hover:text-zinc-900">Close</a>
+        </div>
+
+        {# ── Scenario chips ─────────────────────────────────── #}
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="text-xs uppercase tracking-wider text-zinc-500 mr-1">Scenarios:</span>
+          {% for sc in scenarios %}
+            {% if sc.is_active %}
+              <span class="text-xs px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-medium">
+                ● {{ sc.scenario_label }}
+              </span>
+            {% elif can_edit %}
+              <form method="POST"
+                    action="{{ base_url }}/plan/{{ plan_id }}/estimates/{{ sc.id }}/activate"
+                    class="inline">
+                <button type="submit"
+                        class="text-xs px-2 py-0.5 rounded bg-zinc-100 hover:bg-zinc-200 text-zinc-700">
+                  ○ {{ sc.scenario_label }}
+                </button>
+              </form>
+            {% else %}
+              <span class="text-xs px-2 py-0.5 rounded bg-zinc-100 text-zinc-500">
+                ○ {{ sc.scenario_label }}
+              </span>
+            {% endif %}
+          {% endfor %}
+          {% if can_edit %}
+            <a href="{{ base_url }}?tab=plan&show_estimate={{ plan_id }}&new_scenario=1"
+               class="text-xs px-2 py-0.5 rounded border border-dashed border-zinc-300 text-zinc-500 hover:border-zinc-400">
+              + Add scenario
+            </a>
+          {% endif %}
+        </div>
+
+        {# ── Assumption form ────────────────────────────────── #}
+        {% if can_edit and (active_estimate or new_scenario) %}
+          <form method="POST"
+                action="{{ base_url }}/plan/{{ plan_id }}/estimates{% if active_estimate and not new_scenario %}/{{ est_id }}{% endif %}/save"
+                class="space-y-3 text-sm">
+
+            {% if new_scenario or not active_estimate %}
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Scenario label</label>
+                <input name="scenario_label" required
+                       value="{{ active_estimate.scenario_label if active_estimate and not new_scenario else 'expected' }}"
+                       placeholder="expected | best | worst | custom"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+            {% endif %}
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Model</label>
+                <select name="proposed_model_id" class="w-full px-2 py-1.5 border rounded text-sm">
+                  <option value="">—</option>
+                  {% for m in models %}
+                    <option value="{{ m.id }}"
+                            {% if active_estimate and active_estimate.proposed_model_id and (active_estimate.proposed_model_id | string) == (m.id | string) %}selected{% endif %}>
+                      {{ m.provider }} · {{ m.display_name }}
+                    </option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Tool call count</label>
+                <input name="expected_tool_call_count" type="number" min="0" step="1"
+                       value="{{ active_estimate.expected_tool_call_count if active_estimate and not new_scenario else 0 }}"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Purpose</label>
+              <input name="purpose_text"
+                     value="{{ active_estimate.purpose_text if active_estimate and not new_scenario else '' }}"
+                     placeholder="What is this agent / task for?"
+                     class="w-full px-2 py-1.5 border rounded text-sm">
+            </div>
+
+            <div class="grid grid-cols-3 gap-3">
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Input tokens (avg)</label>
+                <input name="expected_input_size_tokens" type="number" min="0" step="1"
+                       value="{{ active_estimate.expected_input_size_tokens or '' if active_estimate and not new_scenario else '' }}"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Output tokens (avg)</label>
+                <input name="expected_output_size_tokens" type="number" min="0" step="1"
+                       value="{{ active_estimate.expected_output_size_tokens or '' if active_estimate and not new_scenario else '' }}"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Invocations / year</label>
+                <input name="expected_invocations_per_year" type="number" min="0" step="1"
+                       value="{{ active_estimate.expected_invocations_per_year or '' if active_estimate and not new_scenario else '' }}"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Peak multiplier (peak / avg month)</label>
+                <input name="peak_multiplier" type="number" min="0" step="0.1"
+                       value="{{ active_estimate.peak_multiplier if active_estimate and not new_scenario else '1.0' }}"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+              <div>
+                <label class="block text-xs uppercase tracking-wider text-zinc-500 mb-1">Seasonality (free text)</label>
+                <input name="seasonality_pattern_text"
+                       value="{{ active_estimate.seasonality_pattern_text or '' if active_estimate and not new_scenario else '' }}"
+                       placeholder="e.g. 3x in Q4 from renewals"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+            </div>
+
+            <div>
+              <button type="submit" class="verity-btn verity-btn-primary verity-btn-sm">
+                Save sizing
+              </button>
+            </div>
+          </form>
+        {% endif %}
+
+        {# ── Computed numbers ─────────────────────────────── #}
+        {% if active_estimate and active_estimate.cost_estimate_yearly_usd is not none %}
+          <div class="border-t border-zinc-200 pt-3 text-sm space-y-1">
+            <div class="text-xs uppercase tracking-wider text-zinc-500">Computed</div>
+            <div class="grid grid-cols-2 gap-3 font-mono text-xs">
+              <div>
+                Per-invocation:
+                <span class="font-semibold">${{ '{:,.6f}'.format(active_estimate.cost_estimate_per_invocation_usd | float) }}</span>
+              </div>
+              <div>
+                Yearly:
+                <span class="font-semibold">${{ '{:,.2f}'.format(active_estimate.cost_estimate_yearly_usd | float) }}</span>
+              </div>
+            </div>
+            {% if active_estimate.estimate_basis %}
+              <div class="text-[10px] text-zinc-500 font-mono">
+                basis: {{ active_estimate.estimate_basis.blend or 'formula_only' }}
+                · in ${{ active_estimate.estimate_basis.in_price_per_1m or '' }}/1M
+                · out ${{ active_estimate.estimate_basis.out_price_per_1m or '' }}/1M
+                · tool_factor {{ active_estimate.estimate_basis.tool_factor or '1.0' }}
+              </div>
+            {% endif %}
+          </div>
+        {% endif %}
+
+        {# ── Override ─────────────────────────────────────── #}
+        {% if active_estimate and can_edit %}
+          <div class="border-t border-zinc-200 pt-3">
+            <div class="text-xs uppercase tracking-wider text-zinc-500 mb-2">Override (optional)</div>
+            <form method="POST"
+                  action="{{ base_url }}/plan/{{ plan_id }}/estimates/{{ est_id }}/override"
+                  class="grid grid-cols-3 gap-3 text-sm">
+              <div>
+                <label class="block text-xs text-zinc-500 mb-1">Override yearly $</label>
+                <input name="override_usd" type="number" step="0.01" min="0"
+                       value="{{ active_estimate.cost_override_yearly_usd or '' }}"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+              <div class="col-span-2">
+                <label class="block text-xs text-zinc-500 mb-1">Explanation (required when set)</label>
+                <input name="explanation"
+                       value="{{ active_estimate.cost_override_explanation or '' }}"
+                       placeholder="Why does this differ from the calculated estimate?"
+                       class="w-full px-2 py-1.5 border rounded text-sm">
+              </div>
+              <div class="col-span-3">
+                <button type="submit" class="verity-btn verity-btn-secondary verity-btn-sm">
+                  {{ 'Update override' if active_estimate.cost_override_yearly_usd else 'Set override' }}
+                </button>
+                {% if active_estimate.cost_override_yearly_usd %}
+                  <button type="submit" name="clear" value="1"
+                          class="text-xs text-zinc-500 hover:text-zinc-900 ml-2">
+                    Clear override
+                  </button>
+                {% endif %}
+              </div>
+            </form>
+          </div>
+        {% endif %}
+
+      </div>
+    {% endif %}
+
+  </td>
+</tr>

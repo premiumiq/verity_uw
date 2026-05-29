@@ -67,6 +67,12 @@ class Lifecycle:
                 f"Promotion gate requirements not met: {'; '.join(gate_issues)}"
             )
 
+        # 3b. Validate the intake (governance) gate. Linked-intake check
+        # only — entities with no intake_entity_link rows pass through
+        # unchanged, preserving backward compat with legacy seed data.
+        # See docs/architecture/governance-intake.md § 4.5.
+        await self._check_intake_gate(entity_type, current, target_state)
+
         # 4. Determine the gate type for the approval record
         gate_type = f"{current_state.value}_to_{target_state.value}_promotion"
         new_channel = STATE_TO_CHANNEL[target_state]
@@ -95,7 +101,10 @@ class Lifecycle:
         if target_state == LifecycleState.CHAMPION:
             await self._set_champion(entity_type, current, entity_version_id)
 
-        # 7. Create approval record
+        # 7. Create approval record. champion_confirmation_satisfied is
+        # propagated through from the caller; it is true only when the
+        # caller (currently the Studio promote route) verified the
+        # deliberate-confirmation step on a champion transition.
         approval = await self.db.execute_returning("create_approval_record", {
             "entity_type": entity_type.value,
             "entity_version_id": str(entity_version_id),
@@ -112,6 +121,7 @@ class Lifecycle:
             "challenger_metrics_reviewed": request.challenger_metrics_reviewed,
             "model_card_reviewed": request.model_card_reviewed,
             "similarity_flags_reviewed": request.similarity_flags_reviewed,
+            "champion_confirmation_satisfied": request.champion_confirmation_satisfied,
         })
 
         return {
@@ -152,7 +162,9 @@ class Lifecycle:
                 "version_id": str(entity_version_id),
             })
 
-        # Create approval record for rollback
+        # Create approval record for rollback. Rollback is not a
+        # champion promotion, so champion_confirmation_satisfied is
+        # always false on rollback rows.
         approval = await self.db.execute_returning("create_approval_record", {
             "entity_type": entity_type.value,
             "entity_version_id": str(entity_version_id),
@@ -169,6 +181,7 @@ class Lifecycle:
             "challenger_metrics_reviewed": False,
             "model_card_reviewed": False,
             "similarity_flags_reviewed": False,
+            "champion_confirmation_satisfied": False,
         })
 
         return {
@@ -183,6 +196,54 @@ class Lifecycle:
             "entity_type": entity_type.value,
             "entity_version_id": str(entity_version_id),
         })
+
+    # ── READ-ONLY HELPERS (used by Studio UI layer) ───────────
+
+    @staticmethod
+    def legal_next_states(current: LifecycleState) -> list[LifecycleState]:
+        """Return the legal next states for ``current`` per the 7-state
+        machine. Exposed publicly so the Studio template layer can
+        render one promote-action button per legal target without
+        duplicating the transition table.
+        """
+        return list(VALID_TRANSITIONS.get(current, []))
+
+    def gate_block_reason(
+        self,
+        entity_type: EntityType,
+        from_state: LifecycleState,
+        to_state: LifecycleState,
+        version_data: dict,
+    ) -> Optional[str]:
+        """Return a human-readable reason this transition would be
+        blocked, or ``None`` if it would currently pass.
+
+        Used by the Studio promote-action layer to disable buttons +
+        show a tooltip when a transition is legal by shape (per
+        ``VALID_TRANSITIONS``) but blocked by a stored-fact gate (e.g.
+        ``staging_tests_passed`` is false) or by a review-flag gate
+        that the author cannot satisfy from Studio alone. The submit
+        endpoint still defends server-side; this helper exists only
+        so the UI can preemptively explain the obstacle.
+
+        Implementation note: we synthesize an "empty" PromotionRequest
+        so that ``_check_gate_requirements`` evaluates the version's
+        stored facts *and* the (currently unset) review flags. The
+        first issue returned is surfaced verbatim — it is already
+        written for human readers.
+        """
+        # Synthesize a placeholder request that asserts no review
+        # flags. Approver name/rationale are required by the model;
+        # values do not matter for gate evaluation.
+        placeholder = PromotionRequest(
+            target_state=to_state,
+            approver_name="__gate_preview__",
+            rationale="__gate_preview__",
+        )
+        issues = self._check_gate_requirements(
+            entity_type, from_state, to_state, placeholder, version_data,
+        )
+        return issues[0] if issues else None
 
     # ── GATE REQUIREMENT CHECKS ───────────────────────────────
 
@@ -240,6 +301,56 @@ class Lifecycle:
         elif entity_type == EntityType.PROMPT:
             return await self.db.fetch_one("get_prompt_version", {"version_id": str(version_id)})
         return None
+
+    async def _check_intake_gate(
+        self,
+        entity_type: EntityType,
+        current_version: dict,
+        target_state: LifecycleState,
+    ) -> None:
+        """Block promotion when a linked intake (use case) does not allow it.
+
+        Resolves the parent entity (agent/task/prompt header) from the
+        version row and asks IntakeService whether promotion is allowed.
+        Unlinked entities pass through. See
+        docs/architecture/governance-intake.md § 4.5.
+
+        Imported lazily so the SDK can run without intake tables (e.g.
+        in narrowly-scoped unit tests that bypass migrations).
+        """
+        # Map registry EntityType to intake LinkedEntityKind. Both enums
+        # share string values for the four kinds we care about, so a
+        # value lookup is enough.
+        from verity.governance.intake import IntakeService
+        from verity.models.intake import LinkedEntityKind
+
+        try:
+            intake_kind = LinkedEntityKind(entity_type.value)
+        except ValueError:
+            # Unknown entity type — nothing to check.
+            return
+
+        # Resolve the entity (header) id from the version row.
+        # Each version table carries a parent FK column named
+        # {agent|task|prompt}_id; pick the right one.
+        parent_id_key = {
+            EntityType.AGENT: "agent_id",
+            EntityType.TASK: "task_id",
+            EntityType.PROMPT: "prompt_id",
+        }.get(entity_type)
+        if not parent_id_key:
+            return
+        entity_id = current_version.get(parent_id_key)
+        if entity_id is None:
+            return
+
+        intake_service = IntakeService(self.db)
+        result = await intake_service.check_promotion_gate(
+            intake_kind, entity_id, target_state.value,
+        )
+        if not result.allowed:
+            joined = "; ".join(result.reasons)
+            raise ValueError(f"Intake gate blocks promotion: {joined}")
 
     async def _set_champion(self, entity_type: EntityType, current_version: dict, new_version_id: UUID):
         """Set a new champion version and deprecate the old one."""

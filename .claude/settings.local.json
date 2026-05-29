@@ -6,7 +6,12 @@
       "Read(//tmp/**)",
       "Bash(python3 -c ':*)",
       "Bash(mkdir -p /home/avenugopal/verity_uw/edms/src/edms/service)",
-      "Bash(mkdir -p /home/avenugopal/verity_uw/edms/src/edms/core)"
+      "Bash(mkdir -p /home/avenugopal/verity_uw/edms/src/edms/core)",
+      "Bash(.specify/scripts/bash/setup-plan.sh --json)",
+      "Bash(.specify/scripts/bash/setup-tasks.sh --json)",
+      "Bash(git commit -m ' *)",
+      "Bash(mkdir -p /home/avenugopal/verity_v2/specs/adrs /home/avenugopal/verity_v2/specs/features)",
+      "Read(//home/avenugopal/verity_v2/**)"
     ]
   }
 }

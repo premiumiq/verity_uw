@@ -46,3 +46,8 @@ PremiumIQ Verity is an AI governance platform for P&C insurance. "Application X 
 - `postgres` — pgvector/pgvector:pg16 (both databases)
 - `minio` — Document storage
 - `app` — Single FastAPI process (Verity + UW demo)
+
+<!-- SPECKIT START -->
+For additional context about technologies to be used, project structure,
+shell commands, and other important information, read the current plan
+<!-- SPECKIT END -->
