@@ -1,0 +1,144 @@
+{#
+  Promote-action dialog body. Rendered into the page by HTMX
+  (`hx-target` on the trigger button points at the dialog container).
+  The page wraps this partial in a <dialog> shell that handles
+  open/close + focus-trap via Alpine.
+
+  Context variables expected:
+    prompt              the parent prompt row (.name, .display_name)
+    version             the prompt_version row (.id, .lifecycle_state,
+                        .updated_at)
+    target_state        the state this dialog will promote to —
+                        already validated against legal_next_states
+                        by the route handler.
+    is_champion         convenience flag = (target_state == 'champion')
+    updated_at_iso      ISO-8601 string of version.updated_at, used as
+                        the optimistic-concurrency stamp.
+    prior_rationale     optional — when the dialog reopens with an
+                        error, this echoes back what the author typed
+                        so they don't lose their text.
+
+  No persistence across dismiss/reopen — every fresh open starts
+  empty per spec clarification Q3. The prior_rationale variable is
+  only populated by error re-renders within the same submit cycle.
+#}
+<div x-data="{
+        rationale: '{{ prior_rationale|default('', true) }}',
+        nameTyped: '',
+        ack: false,
+        get rationaleOk() { return this.rationale.trim().length >= 10; },
+        {% if is_champion %}
+        get nameOk() { return this.nameTyped.trim() === '{{ prompt.name|e }}'; },
+        get canSubmit() { return this.rationaleOk && this.nameOk && this.ack; },
+        {% else %}
+        get canSubmit() { return this.rationaleOk; },
+        {% endif %}
+     }"
+     class="verity-promote-dialog-body">
+
+  <h2 style="margin: 0 0 8px 0; font-size: 1rem;">
+    {% if is_champion %}
+      Promote to <strong>champion</strong> (production)
+    {% elif target_state == 'deprecated' %}
+      Deprecate this version
+    {% else %}
+      Promote to <strong>{{ target_state }}</strong>
+    {% endif %}
+  </h2>
+
+  <p style="margin: 0 0 12px 0; font-size: 0.85rem; color: var(--verity-text-light);">
+    Currently <em>{{ version.lifecycle_state }}</em>.
+    {% if is_champion %}
+      All consumers that track champion will pick this version up
+      on their next call.
+    {% endif %}
+  </p>
+
+  <form hx-post="/studio/compose/prompts/{{ prompt.name }}/versions/{{ version.id }}/promote"
+        hx-target="this"
+        hx-swap="outerHTML"
+        style="display: flex; flex-direction: column; gap: 10px;">
+
+    <input type="hidden" name="target_state" value="{{ target_state }}">
+    <input type="hidden" name="expected_updated_at" value="{{ updated_at_iso }}">
+
+    <label style="display: flex; flex-direction: column; gap: 4px;">
+      <span style="font-size: 0.8rem; font-weight: 500;">
+        Rationale (minimum 10 characters)
+      </span>
+      <textarea name="rationale"
+                x-model="rationale"
+                required
+                minlength="10"
+                rows="3"
+                placeholder="Why is this promotion appropriate?"
+                style="padding: 6px 8px; font: inherit;
+                       border: 1px solid var(--verity-border);
+                       border-radius: 3px; resize: vertical;"
+                aria-describedby="promote-rationale-hint"></textarea>
+      <span id="promote-rationale-hint" style="font-size: 0.75rem; color: var(--verity-text-light);">
+        Recorded on the audit row alongside actor and timestamp.
+      </span>
+    </label>
+
+    {% if is_champion %}
+      {#
+        Champion-only confirmation block. Two requirements,
+        both enforced server-side as well:
+          1. Type the prompt's name back exactly (case-sensitive,
+             outer-trim).
+          2. Tick the production-impact acknowledgement checkbox.
+      #}
+      <label style="display: flex; flex-direction: column; gap: 4px;">
+        <span style="font-size: 0.8rem; font-weight: 500;">
+          Type the prompt name to confirm:
+          <code style="font-family: ui-monospace, monospace;">{{ prompt.name }}</code>
+        </span>
+        <input type="text"
+               name="champion_name_typed"
+               x-model="nameTyped"
+               required
+               autocomplete="off"
+               spellcheck="false"
+               style="padding: 6px 8px; font: inherit;
+                      border: 1px solid var(--verity-border);
+                      border-radius: 3px;">
+      </label>
+
+      <label style="display: flex; align-items: flex-start; gap: 8px;
+                    font-size: 0.85rem;">
+        <input type="checkbox"
+               name="champion_acknowledgement"
+               value="on"
+               x-model="ack"
+               required
+               style="margin-top: 3px;">
+        <span>
+          I understand this version becomes the live production
+          champion. All consumers tracking champion will pick this
+          up on their next call.
+        </span>
+      </label>
+    {% endif %}
+
+    <div style="display: flex; gap: 8px; justify-content: flex-end;
+                margin-top: 4px;">
+      <button type="button"
+              class="verity-btn verity-btn-secondary"
+              hx-on:click="document.querySelector('#promote-dialog').close()">
+        Cancel
+      </button>
+      <button type="submit"
+              class="verity-btn {% if target_state == 'deprecated' %}verity-btn-deprecate{% else %}verity-btn-promote{% endif %}"
+              x-bind:disabled="!canSubmit">
+        {% if target_state == 'deprecated' %}
+          Deprecate
+        {% elif is_champion %}
+          Promote to champion
+        {% else %}
+          Promote
+        {% endif %}
+      </button>
+    </div>
+  </form>
+</div>

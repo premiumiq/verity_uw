@@ -197,6 +197,54 @@ class Lifecycle:
             "entity_version_id": str(entity_version_id),
         })
 
+    # ── READ-ONLY HELPERS (used by Studio UI layer) ───────────
+
+    @staticmethod
+    def legal_next_states(current: LifecycleState) -> list[LifecycleState]:
+        """Return the legal next states for ``current`` per the 7-state
+        machine. Exposed publicly so the Studio template layer can
+        render one promote-action button per legal target without
+        duplicating the transition table.
+        """
+        return list(VALID_TRANSITIONS.get(current, []))
+
+    def gate_block_reason(
+        self,
+        entity_type: EntityType,
+        from_state: LifecycleState,
+        to_state: LifecycleState,
+        version_data: dict,
+    ) -> Optional[str]:
+        """Return a human-readable reason this transition would be
+        blocked, or ``None`` if it would currently pass.
+
+        Used by the Studio promote-action layer to disable buttons +
+        show a tooltip when a transition is legal by shape (per
+        ``VALID_TRANSITIONS``) but blocked by a stored-fact gate (e.g.
+        ``staging_tests_passed`` is false) or by a review-flag gate
+        that the author cannot satisfy from Studio alone. The submit
+        endpoint still defends server-side; this helper exists only
+        so the UI can preemptively explain the obstacle.
+
+        Implementation note: we synthesize an "empty" PromotionRequest
+        so that ``_check_gate_requirements`` evaluates the version's
+        stored facts *and* the (currently unset) review flags. The
+        first issue returned is surfaced verbatim — it is already
+        written for human readers.
+        """
+        # Synthesize a placeholder request that asserts no review
+        # flags. Approver name/rationale are required by the model;
+        # values do not matter for gate evaluation.
+        placeholder = PromotionRequest(
+            target_state=to_state,
+            approver_name="__gate_preview__",
+            rationale="__gate_preview__",
+        )
+        issues = self._check_gate_requirements(
+            entity_type, from_state, to_state, placeholder, version_data,
+        )
+        return issues[0] if issues else None
+
     # ── GATE REQUIREMENT CHECKS ───────────────────────────────
 
     def _check_gate_requirements(

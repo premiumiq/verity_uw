@@ -1,0 +1,49 @@
+{#
+  Audit history strip for one prompt version. Renders one row per
+  approval_record entry tied to this version, chronologically
+  (oldest first). The outer <section> id mirrors what the parent
+  page uses for HTMX swap-in so the strip can be re-fetched after a
+  successful promote (SC-003).
+
+  Context variables:
+    prompt   parent prompt row (.name)
+    version  prompt_version row (.id, .lifecycle_state)
+    rows     list of approval_record rows returned by
+             list_approvals_for_prompt_version
+             (id, gate_type, from_state, to_state,
+              approver_name, approver_role, rationale,
+              champion_confirmation_satisfied, approved_at).
+
+  A version that has never been promoted renders an empty section —
+  no "never promoted" placeholder per spec Story 3, Scenario 2.
+#}
+<section id="history-strip-{{ version.id }}"
+         class="verity-promote-history"
+         aria-label="Promotion audit trail for v{{ version.version_label|default('?', true) }}">
+  {% if rows %}
+    <h3>Promotion history (v{{ version.version_label|default('?', true) }})</h3>
+    {% for r in rows %}
+      <div class="verity-promote-history__row">
+        <div>
+          <strong>{{ r.approver_name }}</strong>
+          promoted
+          <code>{{ r.from_state or '—' }}</code>
+          →
+          <code>{{ r.to_state or '—' }}</code>
+          {% if r.champion_confirmation_satisfied %}
+            <span class="verity-promote-history__badge"
+                  title="Author explicitly confirmed production impact.">
+              production confirmation given
+            </span>
+          {% endif %}
+        </div>
+        <div class="verity-promote-history__meta">
+          {{ r.approved_at.isoformat() if r.approved_at else '' }}
+        </div>
+        {% if r.rationale %}
+          <div style="font-style: italic;">{{ r.rationale }}</div>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% endif %}
+</section>

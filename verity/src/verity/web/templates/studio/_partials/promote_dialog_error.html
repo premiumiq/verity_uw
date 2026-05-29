@@ -1,0 +1,130 @@
+{#
+  Error partial rendered into the open promote dialog when:
+    - the rationale is too short or otherwise invalid,
+    - a champion submit is missing the name typeback or
+      acknowledgement,
+    - the optimistic-concurrency stamp is stale (Article II),
+    - the lifecycle state machine refuses the transition,
+    - a gate requirement is unsatisfied,
+    - the version disappears between page render and submit.
+
+  The dialog stays open so the author can fix the input or reload.
+  The rationale they typed is echoed back so they don't have to
+  re-write it; champion fields are intentionally NOT echoed (the
+  guard exists specifically to make the author act deliberately,
+  so re-typing is a feature, not a bug).
+
+  Context variables:
+    prompt              parent prompt row (.name).
+    version             prompt_version row (.id, .lifecycle_state,
+                        .updated_at).
+    target_state        the original target the author selected.
+    is_champion         convenience flag.
+    updated_at_iso      ISO-8601 of the *current* updated_at — for
+                        stale-write conflicts, this is the new
+                        server value, so the next retry uses it.
+    prior_rationale     what the author typed (echoed back).
+    error_message       human-readable explanation of the refusal.
+    is_stale_write      True iff the cause was an optimistic-
+                        concurrency conflict; toggles the "reload"
+                        recovery hint.
+#}
+<div class="verity-promote-dialog-body verity-promote-dialog-error">
+
+  <h2 style="margin: 0 0 8px 0; font-size: 1rem; color: var(--verity-red, #8a3030);">
+    {% if is_stale_write %}
+      Reload required
+    {% else %}
+      Promotion refused
+    {% endif %}
+  </h2>
+
+  <p role="alert"
+     style="margin: 0 0 12px 0; padding: 8px 10px;
+            background: #FBEAEA; color: #5A2424;
+            border: 1px solid #E5B8B8; border-radius: 3px;
+            font-size: 0.85rem; white-space: pre-line;">
+    {{ error_message }}
+  </p>
+
+  {% if is_stale_write %}
+    <p style="margin: 0 0 12px 0; font-size: 0.85rem;">
+      Someone else changed this version's state to
+      <strong>{{ version.lifecycle_state }}</strong>.
+      Reload to see their entry before retrying.
+    </p>
+    <div style="display: flex; gap: 8px; justify-content: flex-end;">
+      <button type="button"
+              class="verity-btn verity-btn-secondary"
+              hx-on:click="document.querySelector('#promote-dialog').close()">
+        Close
+      </button>
+      <a href="/studio/compose/prompts/{{ prompt.name }}"
+         class="verity-btn verity-btn-primary">
+        Reload page
+      </a>
+    </div>
+  {% else %}
+    {#
+      Recoverable refusal — re-render the rationale field with the
+      author's prior text so they can edit-and-retry without losing
+      their work. Champion fields are intentionally not echoed.
+    #}
+    <form hx-post="/studio/compose/prompts/{{ prompt.name }}/versions/{{ version.id }}/promote"
+          hx-target="this"
+          hx-swap="outerHTML"
+          style="display: flex; flex-direction: column; gap: 10px;">
+
+      <input type="hidden" name="target_state" value="{{ target_state }}">
+      <input type="hidden" name="expected_updated_at" value="{{ updated_at_iso }}">
+
+      <label style="display: flex; flex-direction: column; gap: 4px;">
+        <span style="font-size: 0.8rem; font-weight: 500;">Rationale</span>
+        <textarea name="rationale"
+                  required
+                  minlength="10"
+                  rows="3"
+                  style="padding: 6px 8px; font: inherit;
+                         border: 1px solid var(--verity-border);
+                         border-radius: 3px; resize: vertical;"
+                  >{{ prior_rationale|default('', true) }}</textarea>
+      </label>
+
+      {% if is_champion %}
+        <label style="display: flex; flex-direction: column; gap: 4px;">
+          <span style="font-size: 0.8rem; font-weight: 500;">
+            Type the prompt name to confirm:
+            <code style="font-family: ui-monospace, monospace;">{{ prompt.name }}</code>
+          </span>
+          <input type="text" name="champion_name_typed"
+                 required autocomplete="off" spellcheck="false"
+                 style="padding: 6px 8px; font: inherit;
+                        border: 1px solid var(--verity-border);
+                        border-radius: 3px;">
+        </label>
+        <label style="display: flex; align-items: flex-start; gap: 8px;
+                      font-size: 0.85rem;">
+          <input type="checkbox" name="champion_acknowledgement"
+                 value="on" required style="margin-top: 3px;">
+          <span>
+            I understand this version becomes the live production
+            champion. All consumers tracking champion will pick this
+            up on their next call.
+          </span>
+        </label>
+      {% endif %}
+
+      <div style="display: flex; gap: 8px; justify-content: flex-end;">
+        <button type="button"
+                class="verity-btn verity-btn-secondary"
+                hx-on:click="document.querySelector('#promote-dialog').close()">
+          Cancel
+        </button>
+        <button type="submit"
+                class="verity-btn {% if target_state == 'deprecated' %}verity-btn-deprecate{% else %}verity-btn-promote{% endif %}">
+          Retry
+        </button>
+      </div>
+    </form>
+  {% endif %}
+</div>

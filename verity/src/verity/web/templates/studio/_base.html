@@ -44,6 +44,11 @@
     <!-- Verity brand stylesheet — shared with the Admin console -->
     <link rel="stylesheet" href="/studio/static/verity.css">
 
+    {# extra_head — pages append CDN imports or page-specific
+       styles here. Empty by default so pages that don't need it
+       pay no cost. #}
+    {% block extra_head %}{% endblock %}
+
     <!--
       Studio-specific micro-styles. Kept inline so Slice 1 doesn't
       touch verity.css. Anything that earns its keep can be lifted

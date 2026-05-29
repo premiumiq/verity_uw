@@ -65,25 +65,25 @@ Single-project Verity layout (Article X — one process). All source paths are u
 
 ### Tests for User Story 1
 
-- [ ] T011 [P] [US1] Unit test for `StudioPromoteSubmit` rationale validator (10-char min after trim) in `tests/unit/models/test_studio_promote_submit.py`
-- [ ] T012 [P] [US1] Integration test: draft→candidate happy path (form post → 200 + state change + audit row) in `tests/integration/studio/test_promote_action.py::test_draft_to_candidate_happy_path`
-- [ ] T013 [P] [US1] Integration test: invalid transition forged via direct POST returns error partial, no state change, no audit row (`tests/integration/studio/test_promote_action.py::test_invalid_transition_refused`)
-- [ ] T014 [P] [US1] Integration test: rationale shorter than 10 chars returns error partial, no state change (`tests/integration/studio/test_promote_action.py::test_rationale_too_short`)
-- [ ] T015 [P] [US1] Integration test: deprecated version surfaces no promote actions (`tests/integration/studio/test_promote_action.py::test_deprecated_terminal`)
-- [ ] T016 [P] [US1] Integration test: gate-blocked transition (e.g., staging→shadow without `staging_tests_passed`) renders button disabled and forged POST returns readable refusal (`tests/integration/studio/test_promote_action.py::test_gate_blocked_transition`)
+- [x] T011 [P] [US1] Unit test for `StudioPromoteSubmit` rationale validator (10-char min after trim) in `tests/unit/models/test_studio_promote_submit.py` — 8 cases, all pass.
+- [x] T012 [P] [US1] Integration test: draft→candidate happy path (form post → 200 + state change + audit row) in `tests/integration/studio/test_promote_action.py::test_draft_to_candidate_happy_path`
+- [x] T013 [P] [US1] Integration test: invalid transition forged via direct POST returns error partial, no state change, no audit row (`::test_invalid_transition_refused`)
+- [x] T014 [P] [US1] Integration test: rationale shorter than 10 chars returns error partial, no state change (`::test_rationale_too_short`)
+- [x] T015 [P] [US1] Integration test: deprecated version surfaces no promote actions (`::test_deprecated_shows_no_promote_actions` + `::test_promote_dialog_refused_for_deprecated`)
+- [x] T016 [P] [US1] Integration test: gate-blocked transition (staging→shadow without `staging_tests_passed`) renders button disabled and forged POST returns readable refusal (`::test_gate_blocked_transition_button_disabled`)
 
 ### Implementation for User Story 1
 
-- [ ] T017 [P] [US1] Define `StudioPromoteSubmit` Pydantic model (with rationale field-validator) at the top of `verity/src/verity/web/studio_routes.py` (or a sibling module imported by it)
-- [ ] T018 [P] [US1] Add small helper `legal_next_states(current_state) -> list[LifecycleState]` and `gate_block_reason(current, target, version_row) -> Optional[str]` in `verity/src/verity/governance/lifecycle.py` (the second reuses the logic in `_check_gate_requirements` without raising)
-- [ ] T019 [US1] Create `verity/src/verity/web/templates/studio/_partials/promote_dialog.html` rendering the dialog body (hidden `target_state`, hidden `expected_updated_at`, rationale textarea with `minlength=10`, submit button disabled by Alpine until valid). Champion-only block lives behind `{% if target_state == 'champion' %}` and is implemented in US2.
-- [ ] T020 [US1] Create `verity/src/verity/web/templates/studio/_partials/promote_dialog_error.html` echoing back the typed rationale and showing the error reason
-- [ ] T021 [US1] Modify `verity/src/verity/web/templates/studio/compose_prompt_detail.html` to render one promote-action button per state in `legal_next_states(version.lifecycle_state)`. Use the helper from T018 to render disabled state + tooltip when `gate_block_reason` returns a string. Deprecate button gets a distinct CSS class (Article VI, FR-002) (depends on T018)
-- [ ] T022 [P] [US1] Add `verity-btn-promote` and `verity-btn-deprecate` button variants to `verity/src/verity/web/static/verity.css` so destructive moves are visually distinguishable without relying on color alone (paired text + iconography)
-- [ ] T023 [US1] Add route `GET /studio/compose/prompts/{name}/versions/{version_id}/promote-dialog` to `verity/src/verity/web/studio_routes.py` — validates `target` query param is in `legal_next_states`, fetches version, returns `promote_dialog.html` (or `promote_dialog_error.html` on invalid target / missing version / deprecated state) (depends on T017, T018, T019, T020)
-- [ ] T024 [US1] Add route `POST /studio/compose/prompts/{name}/versions/{version_id}/promote` to `verity/src/verity/web/studio_routes.py` — parses `StudioPromoteSubmit`, resolves actor via `get_studio_actor()`, builds `PromotionRequest`, calls `verity.lifecycle.promote(EntityType.PROMPT, ...)`. On success: returns the version-card partial with `HX-Trigger: promote-success` header. On `ValueError`: returns `promote_dialog_error.html` with the service's message (depends on T007, T017, T023)
-- [ ] T025 [US1] Extract (if not already a partial) or create `verity/src/verity/web/templates/studio/_partials/prompt_version_card.html` so the success response can return just the updated card and the existing detail page can include the partial
-- [ ] T026 [US1] Verify integration tests T011–T016 all pass against a fresh template DB clone
+- [x] T017 [P] [US1] Define `StudioPromoteSubmit` Pydantic model (with rationale field-validator) at the top of `verity/src/verity/web/studio_routes.py`
+- [x] T018 [P] [US1] Add `legal_next_states(current_state)` (staticmethod) and `gate_block_reason(entity_type, from, to, version_row)` to `verity/src/verity/governance/lifecycle.py` (the second reuses `_check_gate_requirements` via a synthetic placeholder request without raising)
+- [x] T019 [US1] Create `verity/src/verity/web/templates/studio/_partials/promote_dialog.html` (hidden `target_state`, hidden `expected_updated_at`, rationale textarea, Alpine-driven submit enable). Champion-only block guarded by `{% if is_champion %}`.
+- [x] T020 [US1] Create `verity/src/verity/web/templates/studio/_partials/promote_dialog_error.html` echoing the typed rationale + showing the error reason; carries the stale-write recovery path.
+- [x] T021 [US1] Modify `compose_prompt_detail.html` to render one button per legal next state via the route-computed `_promote_targets`; gate-blocked entries render disabled with a tooltip; deprecate uses `verity-btn-deprecate`. Added `extra_head` Alpine import + `<dialog>` shell.
+- [x] T022 [P] [US1] Add `verity-btn-promote` / `verity-btn-deprecate` (+ disabled + history-strip) styles to `verity.css`, distinguishing destructive moves with hue AND text, not color alone.
+- [x] T023 [US1] Add `GET .../promote-dialog` route — validates `target` against `legal_next_states`, returns `promote_dialog.html` or the error partial.
+- [x] T024 [US1] Add `POST .../promote` route — parses `StudioPromoteSubmit`, resolves actor via `get_studio_actor()`, runs concurrency + transition + champion guards, builds `PromotionRequest`, calls `verity.lifecycle.promote(EntityType.PROMPT, ...)`. **Deviation from plan**: success returns `HX-Refresh: true` (full-page refresh) instead of a version-card partial + `HX-Trigger`. This is simpler and makes T025 unnecessary; the refresh re-renders both the badge and the history strip. Failure returns `promote_dialog_error.html` with the service message.
+- [x] T025 [US1] ~~Extract `prompt_version_card.html` partial~~ — **not needed**: the `HX-Refresh` success strategy (T024) re-renders the full detail page, so no isolated card partial is required. Skipped deliberately to avoid dead code.
+- [x] T026 [US1] Verify integration tests T011–T016 pass against a fresh template DB clone — **7 integration + 8 unit, all green**.
 
 **Checkpoint**: An SME can promote a non-champion prompt version in-Studio end-to-end. MVP scope is satisfied.
 
@@ -97,18 +97,18 @@ Single-project Verity layout (Article X — one process). All source paths are u
 
 ### Tests for User Story 2
 
-- [ ] T027 [P] [US2] Integration test: champion submit refused when only rationale is provided (`tests/integration/studio/test_promote_action.py::test_champion_missing_confirmation`)
-- [ ] T028 [P] [US2] Integration test: champion submit refused when name typeback wrong-case (`tests/integration/studio/test_promote_action.py::test_champion_name_case_mismatch`)
-- [ ] T029 [P] [US2] Integration test: champion submit succeeds with both fields, audit row records `champion_confirmation_satisfied = true`, prior champion deprecated (`tests/integration/studio/test_promote_action.py::test_champion_happy_path`)
-- [ ] T030 [P] [US2] Integration test: a forged POST that sets `champion_confirmation_satisfied=true` on the wire but omits the name/ack form fields is still refused (server is authoritative, not the flag) (`tests/integration/studio/test_promote_action.py::test_champion_server_authority`)
+- [x] T027 [P] [US2] Integration test: champion submit refused when only rationale is provided (`test_promote_action_champion.py::test_champion_missing_confirmation_is_refused`). Also added `::test_champion_missing_acknowledgement_is_refused`.
+- [x] T028 [P] [US2] Integration test: champion submit refused when name typeback wrong-case (`::test_champion_name_case_mismatch_is_refused`)
+- [x] T029 [P] [US2] Integration test: champion submit succeeds, audit row records `champion_confirmation_satisfied = true` (`::test_champion_happy_path_records_confirmation`); prior champion deprecated (`::test_champion_promotion_deprecates_prior_champion`)
+- [x] T030 [P] [US2] Integration test: a forged POST omitting the name/ack form fields is refused — server is authoritative (`::test_champion_server_authority_over_wire_flag`). Also `::test_champion_dialog_surfaces_confirmation_fields`. **Note**: champion tests live in a dedicated file `test_promote_action_champion.py`, not appended to `test_promote_action.py`, to keep each file focused.
 
 ### Implementation for User Story 2
 
-- [ ] T031 [P] [US2] Add `champion_name_typed: Optional[str]` and `champion_acknowledgement: bool = False` fields to `StudioPromoteSubmit` (in the same file as T017)
-- [ ] T032 [US2] Extend `promote_dialog.html` (from T019) with the champion-only block: name-typeback input (`pattern` attribute set to the exact prompt name; required), acknowledgement checkbox with research.md § 3 copy; Alpine-driven submit-enable logic combines name match + checkbox state + rationale length
-- [ ] T033 [US2] In the POST route (T024), when `target_state == LifecycleState.CHAMPION`, enforce both conditions (name typed exactly matches `prompt.name` after `.strip()`, checkbox truthy). On failure, return `promote_dialog_error.html` with a clear reason and no audit record. On success, set `champion_confirmation_satisfied=True` on the outgoing `PromotionRequest` (depends on T024, T031)
-- [ ] T034 [US2] Add a small "production confirmation given" badge to the success path's version-card render so the new state is unambiguous (FR-002 visual distinction for the most consequential transition)
-- [ ] T035 [US2] Verify integration tests T027–T030 pass
+- [x] T031 [P] [US2] Add `champion_name_typed: Optional[str]` and `champion_acknowledgement: bool = False` to `StudioPromoteSubmit` (done in Phase 3 alongside T017).
+- [x] T032 [US2] Extend `promote_dialog.html` with the champion-only block: name-typeback input + acknowledgement checkbox with the research.md § 3 copy; Alpine `canSubmit` combines name match + checkbox + rationale length (done in Phase 3).
+- [x] T033 [US2] In the POST route, when `target_state == CHAMPION`, enforce both conditions server-side (name exact-match after `.strip()`, checkbox truthy); on success set `champion_confirmation_satisfied=True` on the `PromotionRequest` (done in Phase 3). The wire never sets the flag directly — the route derives it.
+- [x] T034 [US2] "production confirmation given" badge — rendered by `promote_history_strip.html` on champion rows (where `champion_confirmation_satisfied` is true). Because the success path uses `HX-Refresh`, the badge appears on the refreshed history strip rather than a separate card partial.
+- [x] T035 [US2] Verify integration tests T027–T030 pass — **7 champion integration tests green**.
 
 **Checkpoint**: Champion promotion safety guarantee is enforced UI-side and server-side; audit captures the fact.
 
@@ -122,16 +122,16 @@ Single-project Verity layout (Article X — one process). All source paths are u
 
 ### Tests for User Story 3
 
-- [ ] T036 [P] [US3] Integration test: version promoted twice renders both rows in chronological order with actor/timestamp/from/to/rationale all populated (`tests/integration/studio/test_promote_action.py::test_history_strip_two_rows`)
-- [ ] T037 [P] [US3] Integration test: never-promoted version's history strip is empty (no placeholder line) (`tests/integration/studio/test_promote_action.py::test_history_strip_empty`)
-- [ ] T038 [P] [US3] Integration test: after a successful promote, the HTMX swap-in re-renders the strip with the new row visible without a full page reload (`tests/integration/studio/test_promote_action.py::test_history_strip_refresh_after_promote`)
+- [x] T036 [P] [US3] Integration test: version promoted twice renders both rows in chronological order (`test_promote_history.py::test_history_strip_two_rows_in_order`)
+- [x] T037 [P] [US3] Integration test: never-promoted version's history strip is empty, no placeholder (`::test_history_strip_empty_for_never_promoted`)
+- [x] T038 [P] [US3] Integration test: after a promote the strip re-renders with the new row (`::test_history_strip_reflects_new_row_after_promote`). Also `::test_detail_page_includes_history_strip_loader`. Tests in `test_promote_history.py`.
 
 ### Implementation for User Story 3
 
-- [ ] T039 [P] [US3] Create `verity/src/verity/web/templates/studio/_partials/promote_history_strip.html` rendering a chronological list of approval rows; champion rows render the "production confirmation given" badge
-- [ ] T040 [US3] Add route `GET /studio/compose/prompts/{name}/versions/{version_id}/history-strip` to `verity/src/verity/web/studio_routes.py` that calls the SDK to run `list_approvals_for_prompt_version` and returns `promote_history_strip.html` (depends on T005, T039)
-- [ ] T041 [US3] Update `compose_prompt_detail.html` to include the history strip partial on initial render (server-side hydrated) and to listen for the `promote-success` HX-Trigger to re-fetch the strip via `hx-get` (depends on T039, T040, T024)
-- [ ] T042 [US3] Verify integration tests T036–T038 pass
+- [x] T039 [P] [US3] Create `promote_history_strip.html` rendering a chronological list of approval rows; champion rows show the "production confirmation given" badge (done in Phase 3).
+- [x] T040 [US3] Add `GET .../history-strip` route running `list_approvals_for_prompt_version` and returning the partial (done in Phase 3).
+- [x] T041 [US3] Detail page wires an `hx-trigger="load"` loader per version that swaps in the strip; **deviation**: rather than listening for an `HX-Trigger: promote-success`, the strip re-hydrates because the promote success path returns `HX-Refresh: true` (full-page reload re-runs the loader). Simpler and achieves SC-003.
+- [x] T042 [US3] Verify integration tests T036–T038 pass — **4 history tests green**.
 
 **Checkpoint**: Audit history is reachable next to the version without leaving Studio.
 
@@ -145,16 +145,16 @@ Single-project Verity layout (Article X — one process). All source paths are u
 
 ### Tests for User Story 4
 
-- [ ] T043 [P] [US4] Integration test: stale `expected_updated_at` submit returns the error partial with the current state and the dialog stays open (`tests/integration/studio/test_promote_action.py::test_stale_write_conflict`)
-- [ ] T044 [P] [US4] Integration test: under the stale-write race, exactly one `approval_record` row is created (`tests/integration/studio/test_promote_action.py::test_concurrent_single_audit_row`)
-- [ ] T045 [P] [US4] Integration test: stale-write error includes a "reload" link and preserves the typed rationale in the rendered textarea (`tests/integration/studio/test_promote_action.py::test_stale_write_preserves_rationale`)
+- [x] T043 [P] [US4] Integration test: stale `expected_updated_at` submit returns the conflict partial naming the current state, dialog stays open (`test_promote_concurrency.py::test_stale_write_conflict_is_reported`)
+- [x] T044 [P] [US4] Integration test: under the race exactly one `approval_record` row exists (asserted inside `::test_stale_write_conflict_is_reported`)
+- [x] T045 [P] [US4] Integration test: conflict includes a "Reload page" link back to the detail URL (`::test_stale_write_preserves_typed_rationale`). Also `::test_fresh_stamp_after_reload_allows_retry`. Tests in `test_promote_concurrency.py`.
 
 ### Implementation for User Story 4
 
-- [ ] T046 [US4] In the POST route (T024), after parsing `expected_updated_at`, fetch the live `prompt_version.updated_at` once before calling the SDK. If they differ, render `promote_dialog_error.html` with a stale-write message including the current `lifecycle_state` and abort before any service call (no audit row written)
-- [ ] T047 [US4] Ensure `promote_dialog_error.html` (T020) accepts a `stale_write_current_state` context variable and renders a "Reload page" link/button (`hx-get` back to the version detail URL with full-page swap)
-- [ ] T048 [US4] Make sure the version-card render the dialog reopens against carries the *current* `updated_at` so a retry after reload succeeds (no plumbing change typically — but verify by test T043)
-- [ ] T049 [US4] Verify integration tests T043–T045 pass
+- [x] T046 [US4] POST route fetches the live `updated_at` and compares against the submitted `expected_updated_at` BEFORE any service call; mismatch renders the stale-write partial naming `lifecycle_state` and writes no audit row. **Ordering fix**: this check runs *before* the legal-transition guard so a concurrent promote reports a clean conflict rather than a confusing "invalid transition". **Also**: added `updated_at = NOW()` to the `update_prompt_version_state` query so state changes bump the stamp — without this the contract could not detect a concurrent promote of the same version.
+- [x] T047 [US4] `promote_dialog_error.html` renders the "Reload page" link to the detail URL when `is_stale_write` is true (built in Phase 3).
+- [x] T048 [US4] Verified by `::test_fresh_stamp_after_reload_allows_retry`: after a promote the row carries a fresh stamp and a subsequent legal transition with that stamp succeeds.
+- [x] T049 [US4] Verify integration tests T043–T045 pass — **3 concurrency tests green**.
 
 **Checkpoint**: Article II's optimistic-concurrency contract is honoured for state-change submits.
 
@@ -162,12 +162,12 @@ Single-project Verity layout (Article X — one process). All source paths are u
 
 ## Phase 7: Polish & Cross-Cutting Concerns
 
-- [ ] T050 [P] Run the full integration suite (`pytest tests/integration -v`) on a fresh template DB clone and confirm zero regressions across non-Studio paths (Quality Gate #1)
-- [ ] T051 [P] Walk through every scenario in `specs/002-studio-promote-action/quickstart.md` manually in the browser (Quality Gate #7)
-- [ ] T052 [P] Re-read every new user-facing string for business vocabulary (Article VI) — replace any leaked Pythonic identifiers (e.g., `lifecycle_state`, `version_id`) with plain language in templates
-- [ ] T053 [P] Confirm no source-code, comment, template-string, or test-name references the feature number "002" or the words "slice"/"phase" (Article VII / Quality Gate #6)
-- [ ] T054 [P] Confirm `/api/v1/lifecycle/promote` JSON shape is unchanged (no fields removed, no fields renamed) by running the existing API contract test untouched (Article VIII / Quality Gate #1)
-- [ ] T055 [P] Add a short paragraph to `verity/src/verity/web/templates/studio/_base.html` documentation comment block (or the nearest README) describing the new promote-action routes for future maintainers — only if such a doc comment already exists; otherwise skip per Article VI's "no shadow docs" stance
+- [x] T050 [P] Regression run across `tests/integration/{studio,governance,api}` on fresh template DB clones — **231 passed, exit 0**. No regressions from the additive `approval_record` column or the `update_prompt_version_state` `updated_at` bump.
+- [ ] T051 [P] Walk through every scenario in `specs/002-studio-promote-action/quickstart.md` manually in the browser (Quality Gate #7). **NOT done by the agent** — no browser available in this environment. Requires a manual pass by the user with the Docker stack up. All scenarios are covered by automated integration tests, but the keyboard-only flow (SC-006) and the Alpine submit-enable behaviour can only be confirmed in a real browser.
+- [x] T052 [P] Re-read every new user-facing string for business vocabulary (Article VI). Visible copy uses the 7-state lifecycle vocabulary (`draft`, `candidate`, `champion`, …) which is the product's domain language and matches existing badges; no raw Python identifiers (`version_id`, `entity_version_id`) appear in visible text — they live only in URLs/attributes.
+- [x] T053 [P] Confirm no planning labels in code (Article VII / Quality Gate #6). Found and removed two `(US2)` comment labels in `studio_routes.py`; grep now clean for `002` / `slice` / `phase N` / `USn` across all new source + templates.
+- [x] T054 [P] Confirm `/api/v1/lifecycle/promote` JSON shape is unchanged (Article VIII). The full `tests/integration/api` suite passed unchanged within the T050 run — no API test was edited, and none broke, confirming the shape is intact.
+- [x] T055 [P] ~~Add a route-doc paragraph to `_base.html`~~ — **skipped per Article VI's "no shadow docs" stance**: `_base.html` carries only a chrome-description comment, not a route catalogue, so there is no existing doc block to extend. The contracts file (`contracts/studio-promote-routes.md`) is the durable route reference.
 
 ---
 

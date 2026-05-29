@@ -49,8 +49,14 @@ RETURNING id, lifecycle_state, valid_from, valid_to;
 
 
 -- name: update_prompt_version_state
+-- Bumps updated_at on every state change so the optimistic-
+-- concurrency contract (constitution Article II) catches a
+-- concurrent promotion the same way it catches a concurrent edit:
+-- a stale expected_updated_at no longer matches after another
+-- writer advances the row.
 UPDATE prompt_version
 SET lifecycle_state = %(new_state)s::lifecycle_state,
+    updated_at = NOW(),
     valid_from = CASE WHEN %(new_state)s = 'champion' THEN NOW() ELSE valid_from END,
     valid_to = CASE WHEN %(new_state)s = 'champion' THEN '2999-12-31 23:59:59'::timestamp ELSE valid_to END
 WHERE id = %(version_id)s::uuid
