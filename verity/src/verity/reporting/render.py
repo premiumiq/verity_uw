@@ -1,4 +1,4 @@
-"""Render a resolved dataset into a DOCX file via docxtpl.
+"""Render a resolved dataset into a DOCX file via docform.
 
 PDF rendering (via LibreOffice headless) is intentionally deferred — for now
 we ship DOCX only and let users open it in Word.
@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from docxtpl import DocxTemplate  # type: ignore
+from docform import DocxTemplate  # type: ignore
 
 
 # Paths

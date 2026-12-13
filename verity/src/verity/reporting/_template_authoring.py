@@ -7,7 +7,7 @@ This generates a .docx file at:
     verity/src/verity/reporting/templates/<report_code>.docx
 
 The output is a *starter* — a styled Word document with the correct
-docxtpl placeholders ({{...}}, {%tr ... %}). Designers/compliance teams
+docform placeholders ({{...}}, {%tr ... %}). Designers/compliance teams
 open this in Word and restyle freely (logo, colors, watermark) without
 touching placeholders.
 
@@ -138,11 +138,11 @@ def _enable_different_first_page_header_footer(section):
 
 # =============================================================================
 # Card builders — each asset type's section uses a single-column table where
-# every body row is a "card" repeated by docxtpl via {%tr%}.
+# every body row is a "card" repeated by docform via {%tr%}.
 # =============================================================================
 
 def _add_asset_card_table(doc, *, item_var: str, list_var: str):
-    """Add a single-column table that docxtpl will repeat once per asset.
+    """Add a single-column table that docform will repeat once per asset.
 
     Each card cell contains:
       - Title line: {{ display_name }}  v{{ version_label }}  ·  {{ status }}

@@ -1,7 +1,7 @@
 """Report engine — resolves report_definition + scope params → dataset dict.
 
 The dataset is a plain dict keyed for direct use by:
-  - docxtpl (Word template rendering)
+  - docform (Word template rendering)
   - Jinja2 HTML preview
   - JSON/CSV export
 
