@@ -6,7 +6,7 @@ A report is rows in:
     compliance.requirement_evidence_field (canonical → mart_field manifest)
 
 The engine resolves a report definition to a `dataset` dict, then renders that
-dataset through a docx template (docxtpl). Same dataset can also feed an HTML
+dataset through a docx template (docform). Same dataset can also feed an HTML
 preview or PDF (DOCX → PDF via LibreOffice).
 
 Architecture: docs/architecture/compliance-stack.md (L4 + L5)
